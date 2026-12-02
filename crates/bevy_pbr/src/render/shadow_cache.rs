@@ -14,10 +14,14 @@
 //! In the render world, a light view gets [`CachedShadowView`] when its light is cacheable and its map still lives in
 //! the same texture layer as in the previous frame; the shadow passes skip such views.
 //!
-//! Directional light cascades kept for this frame by [`bevy_light::StaggeredCascades`] are skipped the same way.
+//! Directional light cascades kept for this frame by [`bevy_light::StaggeredCascades`] are skipped the same way, and
+//! so are the cascades of a light with [`bevy_light::CascadeSnap`] whose matrices, visible meshes and casters did not
+//! change for `settle_frames` frames (tracked per camera and cascade in [`CascadeCacheState`]).
 
 use bevy_asset::AssetEvent;
-use bevy_camera::visibility::{CubemapVisibleEntities, InheritedVisibility, VisibleMeshEntities};
+use bevy_camera::visibility::{
+    CascadesVisibleEntities, CubemapVisibleEntities, InheritedVisibility, VisibleMeshEntities,
+};
 use bevy_ecs::{
     component::Component,
     entity::{Entity, EntityHashMap, EntityHashSet},
@@ -26,7 +30,10 @@ use bevy_ecs::{
     resource::Resource,
     system::{Commands, Local, Query, Res},
 };
-use bevy_light::{DirectionalLight, PointLight, SpotLight, StaggeredCascadesState};
+use bevy_light::{
+    CascadeSnap, Cascades, DirectionalLight, PointLight, SpotLight, StaggeredCascadesState,
+};
+use bevy_math::Mat4;
 use bevy_mesh::{Mesh, Mesh3d};
 use bevy_render::{sync_world::RenderEntity, Extract};
 use bevy_transform::components::GlobalTransform;
@@ -63,6 +70,16 @@ pub struct ShadowMapCacheState {
     pub quiet_frames: u32,
     /// A hash of the meshes visible to the light, to notice when that set changes.
     visible_hash: u64,
+}
+
+/// Per-cascade caching state of a directional light with [`CascadeSnap`] (main world): for each camera, each
+/// cascade's matrices, visible-mesh hash and quiet frames; `cacheable` has bit `i` set when cascade `i` can keep its
+/// map for every camera.
+#[derive(Component, Default, Clone, Debug)]
+pub struct CascadeCacheState {
+    views: EntityHashMap<Vec<(Mat4, u64, u32)>>,
+    /// Cascades whose map is reused this frame (bit `i`: cascade `i`).
+    pub cacheable: u32,
 }
 
 /// Marks, in the render world, a light whose shadow map from the previous frame can be reused.
@@ -126,6 +143,17 @@ pub fn update_shadow_map_cache_state(
     >,
     mut mesh_events: MessageReader<AssetEvent<Mesh>>,
     mut changed: Local<EntityHashSet>,
+    mut snapped_lights: Query<
+        (
+            Entity,
+            &DirectionalLight,
+            &Cascades,
+            &CascadesVisibleEntities,
+            Option<&mut CascadeCacheState>,
+        ),
+        With<CascadeSnap>,
+    >,
+    changed_directional: Query<(), Or<(Changed<DirectionalLight>, Changed<GlobalTransform>)>>,
 ) {
     let caching = caching.map(|c| *c).unwrap_or_default();
     // A mesh asset that was added, modified or (re)loaded may change any caster: every light starts over.
@@ -175,6 +203,58 @@ pub fn update_shadow_map_cache_state(
             }
         }
     }
+
+    // `CascadeSnap` lights: a cascade keeps its map while its matrices, its visible meshes and those meshes stay the
+    // same for `settle_frames` frames.
+    for (entity, light, cascades, visible, state) in &mut snapped_lights {
+        if !light.shadow_maps_enabled || !caching.enabled {
+            if state.is_some() {
+                commands.entity(entity).remove::<CascadeCacheState>();
+            }
+            continue;
+        }
+        let light_changed = meshes_changed || changed_directional.get(entity).is_ok();
+        let mut next = CascadeCacheState::default();
+        let mut cacheable = u32::MAX;
+        for (view, view_cascades) in &cascades.cascades {
+            let previous = state.as_ref().and_then(|s| s.views.get(view));
+            let view_visible = visible.entities.get(view);
+            let entries = view_cascades
+                .iter()
+                .enumerate()
+                .map(|(i, cascade)| {
+                    let set = view_visible.and_then(|v| v.get(i));
+                    let hash = visible_hash(set.into_iter());
+                    let quiet = match previous.and_then(|p| p.get(i)) {
+                        Some(&(matrix, previous_hash, quiet))
+                            if !light_changed
+                                && matrix == cascade.clip_from_world
+                                && previous_hash == hash
+                                && !set.is_some_and(|v| v.entities.iter().any(|e| changed.contains(e))) =>
+                        {
+                            quiet.saturating_add(1)
+                        }
+                        _ => 0,
+                    };
+                    if quiet < caching.settle_frames && i < 32 {
+                        cacheable &= !(1 << i);
+                    }
+                    (cascade.clip_from_world, hash, quiet)
+                })
+                .collect();
+            next.views.insert(*view, entries);
+        }
+        next.cacheable = if next.views.is_empty() { 0 } else { cacheable };
+        if std::env::var_os("BEVY_SHADOW_CACHE_DEBUG").is_some() {
+            bevy_log::info!("shadow cache: cascades of {entity} reused: {:04b}", next.cacheable & 0xf);
+        }
+        match state {
+            Some(mut state) => *state = next,
+            None => {
+                commands.entity(entity).insert(next);
+            }
+        }
+    }
 }
 
 /// The cascades of a directional light that kept last frame's matrices this frame (bit `i`: cascade `i`), from
@@ -185,19 +265,26 @@ pub struct FrozenCascades(pub u32);
 /// Extracts which directional light cascades keep last frame's map this frame.
 pub fn extract_frozen_cascades(
     mut commands: Commands,
-    lights: Extract<Query<(RenderEntity, Option<&StaggeredCascadesState>), With<DirectionalLight>>>,
+    lights: Extract<
+        Query<
+            (
+                RenderEntity,
+                Option<&StaggeredCascadesState>,
+                Option<&CascadeCacheState>,
+            ),
+            With<DirectionalLight>,
+        >,
+    >,
 ) {
-    for (render_entity, state) in &lights {
+    for (render_entity, state, cache) in &lights {
         let Ok(mut entity) = commands.get_entity(render_entity) else {
             continue;
         };
-        match state {
-            Some(state) if state.frozen != 0 => {
-                entity.insert(FrozenCascades(state.frozen));
-            }
-            _ => {
-                entity.remove::<FrozenCascades>();
-            }
+        let frozen = state.map_or(0, |s| s.frozen) | cache.map_or(0, |c| c.cacheable);
+        if frozen != 0 {
+            entity.insert(FrozenCascades(frozen));
+        } else {
+            entity.remove::<FrozenCascades>();
         }
     }
 }

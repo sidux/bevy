@@ -2,7 +2,7 @@
 
 use bevy_camera::{Camera, Projection};
 use bevy_ecs::{entity::EntityHashMap, prelude::*};
-use bevy_math::{ops, Mat4, Vec3A, Vec4};
+use bevy_math::{ops, Mat4, Vec3, Vec3A, Vec4};
 use bevy_reflect::prelude::*;
 use bevy_transform::components::GlobalTransform;
 
@@ -190,6 +190,28 @@ pub struct Cascade {
     pub clip_from_world: Mat4,
     /// Size of each shadow map texel in world units.
     pub texel_size: f32,
+    /// With [`CascadeSnap`]: the point this cascade's shadow casters choose their LOD level
+    /// ([`bevy_camera::visibility::VisibilityRange`]) from, the camera position snapped to the cascade's grid, so that
+    /// the levels drawn only change when the cascade's matrices do. `None`: the camera's own choice.
+    pub lod_origin: Option<Vec3>,
+}
+
+/// On a [`DirectionalLight`]: fits each cascade to a world-aligned grid of `1 / cells` of its size, instead of
+/// following the camera texel by texel. The cascade grows by one grid step (so it still covers the camera's frustum
+/// slice; its texels get `1 + 1 / cells` times larger) and its matrices only change when the camera crosses a grid
+/// line. In a static scene its shadow map is then reused between those crossings (see the shadow cache in
+/// `bevy_pbr`), much as Unreal's virtual shadow maps keep pages that did not change.
+#[derive(Component, Clone, Copy, Debug, Reflect)]
+#[reflect(Component, Debug, Clone)]
+pub struct CascadeSnap {
+    /// Grid steps across a cascade (default 8).
+    pub cells: f32,
+}
+
+impl Default for CascadeSnap {
+    fn default() -> Self {
+        Self { cells: 8.0 }
+    }
 }
 
 /// Sets up [`Cascades`] for all shadow mapped [`DirectionalLight`]s.
@@ -201,6 +223,7 @@ pub fn build_directional_light_cascades(
         &DirectionalLight,
         &CascadeShadowConfig,
         &mut Cascades,
+        Option<&CascadeSnap>,
     )>,
 ) {
     let views = views
@@ -214,7 +237,7 @@ pub fn build_directional_light_cascades(
         })
         .collect::<Vec<_>>();
 
-    for (transform, directional_light, cascades_config, mut cascades) in &mut lights {
+    for (transform, directional_light, cascades_config, mut cascades, snap) in &mut lights {
         if !directional_light.shadow_maps_enabled {
             continue;
         }
@@ -247,6 +270,7 @@ pub fn build_directional_light_cascades(
                         directional_light_shadow_map.size as f32,
                         world_from_light,
                         light_view_from_camera,
+                        snap.map(|snap| (snap.cells, world_from_view.w_axis.truncate())),
                     )
                 })
                 .collect();
@@ -266,6 +290,8 @@ fn calculate_cascade(
     cascade_texture_size: f32,
     world_from_light: Mat4,
     light_from_camera: Mat4,
+    // `CascadeSnap`: grid steps across the cascade, and the camera's world position.
+    snap: Option<(f32, Vec3)>,
 ) -> Cascade {
     let mut min = Vec3A::splat(f32::MAX);
     let mut max = Vec3A::splat(f32::MIN);
@@ -284,7 +310,13 @@ fn calculate_cascade(
     // NOTE: The size remains the same unless the view frustum or cascade configuration is modified.
     let body_diagonal = (frustum_corners[0] - frustum_corners[6]).length_squared();
     let far_plane_diagonal = (frustum_corners[4] - frustum_corners[6]).length_squared();
-    let cascade_diameter = body_diagonal.max(far_plane_diagonal).sqrt().ceil();
+    let mut cascade_diameter = body_diagonal.max(far_plane_diagonal).sqrt().ceil();
+    // `CascadeSnap`: a whole-unit grid step; the cascade grows by one step to cover the slice wherever it snaps.
+    let snap = snap.map(|(cells, camera)| {
+        let step = (cascade_diameter / cells.max(1.0)).ceil().max(1.0);
+        cascade_diameter += step;
+        (step, camera)
+    });
 
     // NOTE: If we ensure that cascade_texture_size is a power of 2, then as we made cascade_diameter an
     //       integer, cascade_texel_size is then an integer multiple of a power of 2 and can be
@@ -292,12 +324,27 @@ fn calculate_cascade(
     let cascade_texel_size = cascade_diameter / cascade_texture_size;
     // NOTE: For shadow stability it is very important that the near_plane_center is at integer
     //       multiples of the texel size to be exactly representable in a floating point value.
-    let near_plane_center = Vec3A::new(
+    let mut near_plane_center = Vec3A::new(
         (0.5 * (min.x + max.x) / cascade_texel_size).floor() * cascade_texel_size,
         (0.5 * (min.y + max.y) / cascade_texel_size).floor() * cascade_texel_size,
         // NOTE: max.z is the near plane for right-handed y-up
         max.z,
     );
+    let mut lod_origin = None;
+    if let Some((step, camera)) = snap {
+        // Centre on the grid (then on a texel), near and far planes on the grid: the same matrices for every camera
+        // position within a cell.
+        let on_grid = |v: f32| (v / step).round() * step;
+        let on_texel = |v: f32| (v / cascade_texel_size).floor() * cascade_texel_size;
+        near_plane_center = Vec3A::new(
+            on_texel(on_grid(0.5 * (min.x + max.x))),
+            on_texel(on_grid(0.5 * (min.y + max.y))),
+            (max.z / step).ceil() * step,
+        );
+        min.z = (min.z / step).floor() * step;
+        max.z = near_plane_center.z;
+        lod_origin = Some((camera / step).round() * step);
+    }
 
     // It is critical for `cascade_from_world` to be stable. So rather than forming `world_from_cascade`
     // and inverting it, which risks instability due to numerical precision, we directly form
@@ -332,6 +379,7 @@ fn calculate_cascade(
         clip_from_cascade,
         clip_from_world,
         texel_size: cascade_texel_size,
+        lod_origin,
     }
 }
 

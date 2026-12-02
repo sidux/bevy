@@ -47,7 +47,7 @@ pub use volumetric::{FogVolume, VolumetricFog, VolumetricLight};
 pub mod cascade;
 use cascade::build_directional_light_cascades;
 pub use cascade::{
-    CascadeShadowConfig, CascadeShadowConfigBuilder, Cascades, StaggeredCascades,
+    CascadeShadowConfig, CascadeShadowConfigBuilder, CascadeSnap, Cascades, StaggeredCascades,
     StaggeredCascadesState,
 };
 mod point_light;
@@ -354,6 +354,7 @@ pub fn check_dir_light_mesh_visibility(
             &mut CascadesVisibleEntities,
             Option<&RenderLayers>,
             &ViewVisibility,
+            Option<&Cascades>,
         ),
         Without<SpotLight>,
     >,
@@ -364,7 +365,7 @@ pub fn check_dir_light_mesh_visibility(
             Option<&RenderLayers>,
             Option<&Aabb>,
             Option<&GlobalTransform>,
-            Has<VisibilityRange>,
+            Option<&VisibilityRange>,
             Has<NoFrustumCulling>,
         ),
         (
@@ -380,8 +381,14 @@ pub fn check_dir_light_mesh_visibility(
 ) {
     let visible_entity_ranges = visible_entity_ranges.as_deref();
 
-    for (directional_light, frusta, mut visible_entities, maybe_view_mask, light_view_visibility) in
-        &mut directional_lights
+    for (
+        directional_light,
+        frusta,
+        mut visible_entities,
+        maybe_view_mask,
+        light_view_visibility,
+        cascades,
+    ) in &mut directional_lights
     {
         let mut views_to_remove = Vec::new();
         for (view, cascade_view_entities) in &mut visible_entities.entities {
@@ -419,6 +426,18 @@ pub fn check_dir_light_mesh_visibility(
                 thread_queue.resize(view_frusta.len(), Vec::default());
             }
 
+            // `CascadeSnap`: each cascade picks LOD levels from its own snapped origin.
+            let lod_origins: SmallVec<[Option<Vec3A>; 4]> = (0..view_frusta.len())
+                .map(|i| {
+                    cascades
+                        .and_then(|c| c.cascades.get(view))
+                        .and_then(|c| c.get(i))
+                        .and_then(|c| c.lod_origin)
+                        .map(Vec3A::from)
+                })
+                .collect();
+            let snapped = lod_origins.iter().any(Option::is_some);
+
             visible_entity_query.par_iter().for_each_init(
                 || {
                     let mut entities = view_visible_entities_queue.borrow_local_mut();
@@ -432,7 +451,7 @@ pub fn check_dir_light_mesh_visibility(
                     maybe_entity_mask,
                     maybe_aabb,
                     maybe_transform,
-                    has_visibility_range,
+                    maybe_range,
                     has_no_frustum_culling,
                 )| {
                     if !inherited_visibility.get() {
@@ -444,21 +463,36 @@ pub fn check_dir_light_mesh_visibility(
                         return;
                     }
 
-                    // Check visibility ranges.
-                    if has_visibility_range
-                        && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
-                            !visible_entity_ranges.entity_is_in_range_of_view(entity, *view)
-                        })
-                    {
+                    // Check visibility ranges (from the camera; per cascade with `CascadeSnap`).
+                    let in_camera_range = maybe_range.is_none()
+                        || visible_entity_ranges.is_none_or(|visible_entity_ranges| {
+                            visible_entity_ranges.entity_is_in_range_of_view(entity, *view)
+                        });
+                    if !in_camera_range && !(snapped && maybe_aabb.is_some()) {
                         return;
                     }
+                    let in_cascade_range = |cascade: usize| match (maybe_range, lod_origins[cascade]) {
+                        (Some(range), Some(origin)) => {
+                            let position = match (range.use_aabb, maybe_aabb, maybe_transform) {
+                                (true, Some(aabb), Some(t)) => t.affine().transform_point3a(aabb.center),
+                                (_, _, Some(t)) => t.translation_vec3a(),
+                                _ => origin,
+                            };
+                            !range.is_culled(position.distance(origin))
+                        }
+                        _ => in_camera_range,
+                    };
 
                     if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
                         let mut visible = false;
-                        for (frustum, frustum_visible_entities) in view_frusta
+                        for (cascade, (frustum, frustum_visible_entities)) in view_frusta
                             .iter()
                             .zip(view_visible_entities_local_queue.iter_mut())
+                            .enumerate()
                         {
+                            if !in_cascade_range(cascade) {
+                                continue;
+                            }
                             // Disable near-plane culling, as a shadow caster could lie before the near plane.
                             if !has_no_frustum_culling
                                 && !frustum.intersects_obb(aabb, &transform.affine(), false, true)
