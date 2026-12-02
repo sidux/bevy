@@ -15,8 +15,14 @@ webgpu = []
 smaa_luts = ["bevy_image/ktx2", "bevy_image/zstd"]
 dlss = ["dep:dlss_wgpu", "dep:uuid", "bevy_render/raw_vulkan_init"]
 force_disable_dlss = ["dlss_wgpu?/mock"]
+# Apple MetalFX temporal upscaling (`metalfx`): Apple platforms, Metal backend.
+metalfx = ["dep:wgpu", "dep:cc"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
 
 [dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"], optional = true }
 # bevy
 bevy_asset = { path = "../bevy_asset", version = "0.20.0-dev" }
 bevy_reflect = { path = "../bevy_reflect", version = "0.20.0-dev" }

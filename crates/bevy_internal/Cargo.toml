@@ -102,6 +102,9 @@ area_light_luts = ["bevy_pbr?/area_light_luts", "ktx2", "bevy_image/zstd"]
 # NVIDIA Deep Learning Super Sampling
 dlss = ["bevy_anti_alias/dlss", "bevy_solari?/dlss"]
 
+# Apple MetalFX temporal upscaling (Apple platforms, Metal backend)
+metalfx = ["bevy_anti_alias/metalfx"]
+
 # Forcibly disable DLSS so that `cargo build --all-features` works without the DLSS SDK being installed. Not meant for users.
 force_disable_dlss = [
   "bevy_anti_alias?/force_disable_dlss",
