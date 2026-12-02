@@ -2221,7 +2221,8 @@ impl UniformAllocationPipelines {
 )]
 pub fn prepare_preprocess_bind_groups(
     mut commands: Commands,
-    views: Query<(Entity, &ExtractedView)>,
+    // Shadow views the shadow cache keeps run no preprocessing (see `CachedShadowView`): no bind groups.
+    views: Query<(Entity, &ExtractedView), Without<CachedShadowView>>,
     view_depth_pyramids: Query<(&ViewDepthPyramid, &PreviousViewUniformOffset)>,
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
