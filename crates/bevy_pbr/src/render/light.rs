@@ -2963,6 +2963,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         Has<PreprocessBindGroups>,
         Has<SkipGpuPreprocess>,
         Has<NoIndirectDrawing>,
+        Has<CachedShadowView>,
     )>,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
     preprocess_pipelines: Option<Res<PreprocessPipelines>>,
@@ -2986,10 +2987,15 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             has_preprocess_bind_groups,
             has_skip_gpu_preprocess,
             has_no_indirect_drawing,
+            cached,
         )) = view_light_query.get(view_light_entity)
         else {
             continue;
         };
+        // This cascade kept last frame's matrices and map (`StaggeredCascades`, `shadow_cache.rs`).
+        if cached {
+            continue;
+        }
 
         // Make sure to build indirect parameters here, as the normal
         // `*_prepass_build_indirect_parameters` functions only run for root

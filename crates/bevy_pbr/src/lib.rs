@@ -384,6 +384,7 @@ impl Plugin for PbrPlugin {
                 (
                     extract_lights,
                     extract_shadow_map_cacheable,
+                    extract_frozen_cascades,
                     extract_ambient_light_resource,
                     extract_ambient_light,
                     extract_shadow_filtering_method,

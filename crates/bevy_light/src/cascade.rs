@@ -334,3 +334,97 @@ fn calculate_cascade(
         texel_size: cascade_texel_size,
     }
 }
+
+/// Updates a [`DirectionalLight`]'s far cascades less often than every frame: cascade `i >= first` is rebuilt (and
+/// its shadow map rendered) on one frame out of `interval`, the far cascades taking turns; in between it keeps its
+/// previous matrices, so the map rendered then stays valid and its shadow pass is skipped.
+///
+/// Far cascades are the most expensive to render (they cover the most geometry) and the least sensitive to
+/// staleness: the camera moves little relative to their size. The cost: a caster that moves shows its shadow in
+/// those cascades up to `interval - 1` frames late. Changing the light, its [`CascadeShadowConfig`] or the
+/// [`DirectionalLightShadowMap`] rebuilds every cascade.
+#[derive(Component, Clone, Copy, Debug, Reflect)]
+#[reflect(Component, Debug, Clone)]
+pub struct StaggeredCascades {
+    /// The first cascade that is not rebuilt every frame.
+    pub first: usize,
+    /// How many frames each staggered cascade keeps its map (1: every frame, i.e. off).
+    pub interval: u32,
+}
+
+impl Default for StaggeredCascades {
+    fn default() -> Self {
+        Self {
+            first: 2,
+            interval: 2,
+        }
+    }
+}
+
+/// What [`stagger_directional_light_cascades`] keeps between frames for a light with [`StaggeredCascades`].
+#[derive(Component, Clone, Debug, Default)]
+pub struct StaggeredCascadesState {
+    frame: u32,
+    previous: EntityHashMap<Vec<Cascade>>,
+    /// Bit `i`: cascade `i` kept last frame's matrices this frame (for every view), so its map can be reused.
+    pub frozen: u32,
+}
+
+/// Puts back last frame's matrices into the cascades of a [`StaggeredCascades`] light that are not due this frame.
+/// Runs right after [`build_directional_light_cascades`], so frusta, visibility and the shadow uniforms all follow.
+pub fn stagger_directional_light_cascades(
+    mut commands: Commands,
+    shadow_map: Res<DirectionalLightShadowMap>,
+    mut lights: Query<(
+        Entity,
+        &StaggeredCascades,
+        Ref<DirectionalLight>,
+        Ref<CascadeShadowConfig>,
+        Ref<GlobalTransform>,
+        &mut Cascades,
+        Option<&mut StaggeredCascadesState>,
+    )>,
+) {
+    for (entity, stagger, light, config, transform, mut cascades, state) in &mut lights {
+        let Some(mut state) = state else {
+            commands.entity(entity).insert(StaggeredCascadesState {
+                previous: cascades.cascades.clone(),
+                ..Default::default()
+            });
+            continue;
+        };
+        state.frame = state.frame.wrapping_add(1);
+        state.frozen = 0;
+        let reset = !light.shadow_maps_enabled
+            || light.is_changed()
+            || config.is_changed()
+            || transform.is_changed()
+            || shadow_map.is_changed()
+            || stagger.interval <= 1;
+        if !reset {
+            let frame = state.frame;
+            let mut frozen = u32::MAX;
+            for (view, view_cascades) in cascades.bypass_change_detection().cascades.iter_mut() {
+                let mut view_frozen = 0;
+                if let Some(previous) = state.previous.get(view)
+                    && previous.len() == view_cascades.len()
+                {
+                    for (i, cascade) in view_cascades.iter_mut().enumerate().skip(stagger.first) {
+                        // The staggered cascades take turns: each is due one frame out of `interval`.
+                        if (frame.wrapping_add(i as u32)) % stagger.interval != 0 {
+                            *cascade = previous[i].clone();
+                            view_frozen |= 1 << i;
+                        }
+                    }
+                }
+                frozen &= view_frozen;
+            }
+            state.frozen = if cascades.cascades.is_empty() {
+                0
+            } else {
+                frozen
+            };
+        }
+        state.previous.clone_from(&cascades.cascades);
+    }
+}

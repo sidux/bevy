@@ -46,7 +46,10 @@ mod volumetric;
 pub use volumetric::{FogVolume, VolumetricFog, VolumetricLight};
 pub mod cascade;
 use cascade::build_directional_light_cascades;
-pub use cascade::{CascadeShadowConfig, CascadeShadowConfigBuilder, Cascades};
+pub use cascade::{
+    CascadeShadowConfig, CascadeShadowConfigBuilder, Cascades, StaggeredCascades,
+    StaggeredCascadesState,
+};
 mod point_light;
 pub use point_light::{
     update_point_light_frusta, PointLight, PointLightShadowMap, PointLightTexture,
@@ -240,6 +243,9 @@ impl Plugin for LightPlugin {
                         .after(TransformSystems::Propagate)
                         .before(bevy_app::TransformGizmoRenderStep)
                         .after(CameraUpdateSystems),
+                    cascade::stagger_directional_light_cascades
+                        .in_set(SimulationLightSystems::UpdateDirectionalLightCascades)
+                        .after(build_directional_light_cascades),
                     extract_chromatic_phase_textures.after(AssetEventSystems),
                 ),
             );

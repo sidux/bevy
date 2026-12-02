@@ -13,6 +13,8 @@
 //!
 //! In the render world, a light view gets [`CachedShadowView`] when its light is cacheable and its map still lives in
 //! the same texture layer as in the previous frame; the shadow passes skip such views.
+//!
+//! Directional light cascades kept for this frame by [`bevy_light::StaggeredCascades`] are skipped the same way.
 
 use bevy_asset::AssetEvent;
 use bevy_camera::visibility::{InheritedVisibility, VisibleMeshEntities};
@@ -24,7 +26,7 @@ use bevy_ecs::{
     resource::Resource,
     system::{Commands, Local, Query, Res},
 };
-use bevy_light::{PointLight, SpotLight};
+use bevy_light::{DirectionalLight, PointLight, SpotLight, StaggeredCascadesState};
 use bevy_mesh::{Mesh, Mesh3d};
 use bevy_render::{sync_world::RenderEntity, Extract};
 use bevy_transform::components::GlobalTransform;
@@ -131,10 +133,19 @@ pub fn update_shadow_map_cache_state(
             continue;
         }
         let hash = visible_hash(visible);
-        let dirty = meshes_changed
-            || changed_lights.get(entity).is_ok()
-            || state.as_ref().is_none_or(|s| s.visible_hash != hash)
-            || visible.entities.iter().any(|e| changed.contains(e));
+        let reasons = [
+            meshes_changed,
+            changed_lights.get(entity).is_ok(),
+            state.as_ref().is_none_or(|s| s.visible_hash != hash),
+            visible.entities.iter().any(|e| changed.contains(e)),
+        ];
+        let dirty = reasons.iter().any(|r| *r);
+        if dirty && std::env::var_os("BEVY_SHADOW_CACHE_DEBUG").is_some() {
+            bevy_log::info!(
+                "shadow cache: {entity} dirty (mesh assets, light, visible set, casters) = {reasons:?}, {} visible",
+                visible.entities.len()
+            );
+        }
         match state {
             Some(mut state) => {
                 state.quiet_frames = if dirty {
@@ -154,11 +165,41 @@ pub fn update_shadow_map_cache_state(
     }
 }
 
+/// The cascades of a directional light that kept last frame's matrices this frame (bit `i`: cascade `i`), from
+/// [`StaggeredCascadesState`] (render world).
+#[derive(Component, Clone, Copy, Debug)]
+pub struct FrozenCascades(pub u32);
+
+/// Extracts which directional light cascades keep last frame's map this frame.
+pub fn extract_frozen_cascades(
+    mut commands: Commands,
+    lights: Extract<Query<(RenderEntity, Option<&StaggeredCascadesState>), With<DirectionalLight>>>,
+) {
+    for (render_entity, state) in &lights {
+        let Ok(mut entity) = commands.get_entity(render_entity) else {
+            continue;
+        };
+        match state {
+            Some(state) if state.frozen != 0 => {
+                entity.insert(FrozenCascades(state.frozen));
+            }
+            _ => {
+                entity.remove::<FrozenCascades>();
+            }
+        }
+    }
+}
+
 /// Extracts which lights may reuse their shadow map this frame.
 pub fn extract_shadow_map_cacheable(
     mut commands: Commands,
     caching: Extract<Option<Res<ShadowMapCaching>>>,
-    lights: Extract<Query<(RenderEntity, Option<&ShadowMapCacheState>), Or<(With<PointLight>, With<SpotLight>)>>>,
+    lights: Extract<
+        Query<
+            (RenderEntity, Option<&ShadowMapCacheState>),
+            Or<(With<PointLight>, With<SpotLight>)>,
+        >,
+    >,
 ) {
     let settle = caching.as_deref().map(|c| c.settle_frames).unwrap_or(120);
     for (render_entity, state) in &lights {
@@ -186,10 +227,13 @@ pub fn mark_cached_shadow_views(
     mut commands: Commands,
     views: Query<(Entity, &LightEntity, Has<CachedShadowView>), With<ShadowView>>,
     cacheable: Query<(), With<ShadowMapCacheable>>,
+    frozen_cascades: Query<&FrozenCascades>,
     shadow_bindings: Query<&ViewShadowBindings>,
     clusterable: Option<Res<GlobalClusterableObjectMeta>>,
     mut previous: Local<EntityHashMap<MapSlot>>,
     mut seen: Local<EntityHashMap<MapSlot>>,
+    mut previous_cascades: Local<EntityHashMap<MapSlot>>,
+    mut seen_cascades: Local<EntityHashMap<MapSlot>>,
 ) {
     let point_texture = shadow_bindings
         .iter()
@@ -200,11 +244,41 @@ pub fn mark_cached_shadow_views(
         .next()
         .map(|b| b.directional_light_depth_texture.id());
     seen.clear();
+    seen_cascades.clear();
+    let mark = |commands: &mut Commands, view: Entity, reuse: bool, was_cached: bool| {
+        if reuse && !was_cached {
+            commands.entity(view).insert(CachedShadowView);
+        } else if !reuse && was_cached {
+            commands.entity(view).remove::<CachedShadowView>();
+        }
+    };
+    let cascade_views = views
+        .iter()
+        .filter(|(_, light, _)| matches!(light, LightEntity::Directional { .. }))
+        .count();
     for (view, light, was_cached) in &views {
         let (light_entity, texture) = match *light {
             LightEntity::Point { light_entity } => (light_entity, point_texture),
             LightEntity::Spot { light_entity } => (light_entity, spot_texture),
-            LightEntity::Directional { .. } => continue,
+            LightEntity::Directional {
+                light_entity,
+                cascade_index,
+            } => {
+                // Cascade views persist from frame to frame: a view whose cascade kept its matrices reuses its map,
+                // if the shadow texture and the set of cascade views (hence the layers) are the same as last frame.
+                let slot = MapSlot {
+                    texture: spot_texture,
+                    layer: Some(cascade_views),
+                };
+                seen_cascades.insert(view, slot);
+                let reuse = frozen_cascades
+                    .get(light_entity)
+                    .is_ok_and(|f| f.0 & (1 << cascade_index) != 0)
+                    && slot.texture.is_some()
+                    && previous_cascades.get(&view) == Some(&slot);
+                mark(&mut commands, view, reuse, was_cached);
+                continue;
+            }
         };
         let slot = MapSlot {
             texture,
@@ -216,11 +290,23 @@ pub fn mark_cached_shadow_views(
         let reuse = cacheable.get(light_entity).is_ok()
             && texture.is_some()
             && previous.get(&light_entity) == Some(&slot);
-        if reuse && !was_cached {
-            commands.entity(view).insert(CachedShadowView);
-        } else if !reuse && was_cached {
-            commands.entity(view).remove::<CachedShadowView>();
-        }
+        mark(&mut commands, view, reuse, was_cached);
+    }
+    core::mem::swap(&mut *previous_cascades, &mut *seen_cascades);
+    if std::env::var_os("BEVY_SHADOW_CACHE_DEBUG").is_some() {
+        let mut lights: Vec<_> = seen
+            .iter()
+            .map(|(e, slot)| {
+                (
+                    *e,
+                    cacheable.get(*e).is_ok(),
+                    previous.get(e) == Some(slot),
+                    slot.layer,
+                )
+            })
+            .collect();
+        lights.sort_by_key(|l| l.0);
+        bevy_log::info!("shadow cache (render): (light, cacheable, same slot, layer) {lights:?}");
     }
     core::mem::swap(&mut *previous, &mut *seen);
 }
