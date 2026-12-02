@@ -2,7 +2,7 @@ use super::{
     pipelines::MeshletPipelines,
     resource_manager::{MeshletViewBindGroups, MeshletViewResources, ResourceManager},
 };
-use crate::{LightEntity, ShadowView};
+use crate::{CachedShadowView, LightEntity, ShadowView};
 use bevy_color::LinearRgba;
 use bevy_core_pipeline::prepass::PreviousViewUniformOffset;
 use bevy_ecs::prelude::*;
@@ -35,6 +35,7 @@ pub fn meshlet_visibility_buffer_raster(
         &PreviousViewUniformOffset,
         &MeshletViewBindGroups,
         &MeshletViewResources,
+        Has<CachedShadowView>,
     )>,
     resource_manager: Res<ResourceManager>,
     mut ctx: RenderContext,
@@ -199,8 +200,13 @@ pub fn meshlet_visibility_buffer_raster(
         previous_view_offset,
         meshlet_view_bind_groups,
         meshlet_view_resources,
+        cached,
     ) in view_light_query.iter()
     {
+        // The shadow cache kept this view's map from an earlier frame (meshlets included): nothing to redraw.
+        if cached {
+            continue;
+        }
         let shadow_visibility_buffer_hardware_raster_pipeline =
             if let LightEntity::Directional { .. } = light_type {
                 visibility_buffer_hardware_raster_shadow_view_unclipped_pipeline
