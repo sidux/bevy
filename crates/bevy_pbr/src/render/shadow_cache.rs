@@ -17,7 +17,7 @@
 //! Directional light cascades kept for this frame by [`bevy_light::StaggeredCascades`] are skipped the same way.
 
 use bevy_asset::AssetEvent;
-use bevy_camera::visibility::{InheritedVisibility, VisibleMeshEntities};
+use bevy_camera::visibility::{CubemapVisibleEntities, InheritedVisibility, VisibleMeshEntities};
 use bevy_ecs::{
     component::Component,
     entity::{Entity, EntityHashMap, EntityHashSet},
@@ -73,11 +73,22 @@ pub struct ShadowMapCacheable;
 #[derive(Component, Clone, Copy, Debug)]
 pub struct CachedShadowView;
 
-fn visible_hash(visible: &VisibleMeshEntities) -> u64 {
+/// The meshes visible to a light: a spot light's, or the union of a point light's six cube faces.
+fn visible_sets<'a>(
+    spot: Option<&'a VisibleMeshEntities>,
+    cube: Option<&'a CubemapVisibleEntities>,
+) -> impl Iterator<Item = &'a VisibleMeshEntities> {
+    spot.into_iter()
+        .chain(cube.into_iter().flat_map(CubemapVisibleEntities::iter))
+}
+
+fn visible_hash<'a>(sets: impl Iterator<Item = &'a VisibleMeshEntities>) -> u64 {
     let mut hasher = bevy_platform::hash::FixedHasher.build_hasher();
-    visible.entities.len().hash(&mut hasher);
-    for entity in &visible.entities {
-        entity.hash(&mut hasher);
+    for visible in sets {
+        visible.entities.len().hash(&mut hasher);
+        for entity in &visible.entities {
+            entity.hash(&mut hasher);
+        }
     }
     hasher.finish()
 }
@@ -90,7 +101,8 @@ pub fn update_shadow_map_cache_state(
         Entity,
         Option<&PointLight>,
         Option<&SpotLight>,
-        &VisibleMeshEntities,
+        Option<&VisibleMeshEntities>,
+        Option<&CubemapVisibleEntities>,
         Option<&mut ShadowMapCacheState>,
     )>,
     changed_lights: Query<
@@ -123,7 +135,7 @@ pub fn update_shadow_map_cache_state(
     changed.clear();
     changed.extend(changed_meshes.iter());
 
-    for (entity, point, spot, visible, state) in &mut lights {
+    for (entity, point, spot, visible, cube, state) in &mut lights {
         let shadows = point.is_some_and(|p| p.shadow_maps_enabled)
             || spot.is_some_and(|s| s.shadow_maps_enabled);
         if !shadows || !caching.enabled {
@@ -132,18 +144,18 @@ pub fn update_shadow_map_cache_state(
             }
             continue;
         }
-        let hash = visible_hash(visible);
+        let hash = visible_hash(visible_sets(visible, cube));
         let reasons = [
             meshes_changed,
             changed_lights.get(entity).is_ok(),
             state.as_ref().is_none_or(|s| s.visible_hash != hash),
-            visible.entities.iter().any(|e| changed.contains(e)),
+            visible_sets(visible, cube).any(|v| v.entities.iter().any(|e| changed.contains(e))),
         ];
         let dirty = reasons.iter().any(|r| *r);
         if dirty && std::env::var_os("BEVY_SHADOW_CACHE_DEBUG").is_some() {
             bevy_log::info!(
                 "shadow cache: {entity} dirty (mesh assets, light, visible set, casters) = {reasons:?}, {} visible",
-                visible.entities.len()
+                visible_sets(visible, cube).map(|v| v.entities.len()).sum::<usize>()
             );
         }
         match state {
@@ -263,7 +275,7 @@ pub fn mark_cached_shadow_views(
         .count();
     for (view, light, was_cached) in &views {
         let (light_entity, texture) = match *light {
-            LightEntity::Point { light_entity } => (light_entity, point_texture),
+            LightEntity::Point { light_entity, .. } => (light_entity, point_texture),
             LightEntity::Spot { light_entity } => (light_entity, spot_texture),
             LightEntity::Directional {
                 light_entity,
