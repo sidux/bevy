@@ -2923,12 +2923,22 @@ pub const LATE_SHADOW_PASS: bool = true;
 /// At present, these consist of the point and spot light shadow maps.
 pub fn shared_shadow_pass<const IS_LATE: bool>(
     world: &World,
-    view_light_query: ViewQuery<(Entity, &ShadowView, &ExtractedView, Has<OcclusionCulling>)>,
+    view_light_query: ViewQuery<(
+        Entity,
+        &ShadowView,
+        &ExtractedView,
+        Has<OcclusionCulling>,
+        Has<CachedShadowView>,
+    )>,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
     mut ctx: RenderContext,
 ) {
-    let (view_light_entity, view_light, extracted_light_view, occlusion_culling) =
+    let (view_light_entity, view_light, extracted_light_view, occlusion_culling, cached) =
         view_light_query.into_inner();
+    // The map from the previous frame is still valid (`shadow_cache.rs`): no clear, no draw.
+    if cached {
+        return;
+    }
     view_shadow_pass::<IS_LATE>(
         view_light_entity,
         view_light,

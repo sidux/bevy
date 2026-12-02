@@ -256,6 +256,13 @@ impl Plugin for PbrPlugin {
             app.add_plugins(DeferredPbrLightingPlugin);
         }
 
+        // Point and spot light shadow maps are reused while nothing in their range changes.
+        app.init_resource::<ShadowMapCaching>().add_systems(
+            PostUpdate,
+            update_shadow_map_cache_state
+                .after(bevy_light::SimulationLightSystems::CheckLightVisibility),
+        );
+
         // Initialize the default material handle.
         app.world_mut()
             .resource_mut::<Assets<StandardMaterial>>()
@@ -376,6 +383,7 @@ impl Plugin for PbrPlugin {
                 ExtractSchedule,
                 (
                     extract_lights,
+                    extract_shadow_map_cacheable,
                     extract_ambient_light_resource,
                     extract_ambient_light,
                     extract_shadow_filtering_method,
@@ -389,6 +397,7 @@ impl Plugin for PbrPlugin {
                     prepare_lights
                         .in_set(RenderSystems::CreateViews)
                         .after(sort_cameras),
+                    mark_cached_shadow_views.in_set(RenderSystems::PrepareResources),
                     prepare_clusters_for_cpu_clustering
                         .in_set(RenderSystems::PrepareResources)
                         .run_if(
