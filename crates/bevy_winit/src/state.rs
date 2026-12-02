@@ -516,6 +516,15 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
     }
 }
 
+/// `BEVY_WINIT_UNPACED=1`: in continuous mode, poll the event loop and update on every pass of it, instead of
+/// waiting for `RedrawRequested`, which macOS delivers on the display's refresh: there a frame that misses a
+/// refresh waits for the next one (a 12 ms frame takes 16.7 ms on a 120 Hz panel). The render thread (pipelined
+/// rendering) and the swapchain then pace the app.
+fn winit_unpaced() -> bool {
+    static UNPACED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *UNPACED.get_or_init(|| std::env::var_os("BEVY_WINIT_UNPACED").is_some_and(|v| v == "1"))
+}
+
 impl WinitAppRunnerState {
     fn redraw_requested(&mut self, event_loop: &ActiveEventLoop) {
         let mut redraw_message_cursor = MessageCursor::<RequestRedraw>::default();
@@ -623,7 +632,9 @@ impl WinitAppRunnerState {
             // Additional condition for Windows OS.
             // If no windows are visible, redraw calls will never succeed, which results in no app update calls being performed.
             // This is a temporary solution, full solution is mentioned here: https://github.com/bevyengine/bevy/issues/1343#issuecomment-770091684
-            if !self.ran_update_since_last_redraw || all_invisible {
+            // (`BEVY_WINIT_UNPACED=1`: every pass of the event loop, see `winit_unpaced`.)
+            let unpaced = matches!(update_mode, UpdateMode::Continuous) && winit_unpaced();
+            if !self.ran_update_since_last_redraw || all_invisible || unpaced {
                 self.run_app_update();
                 #[cfg(feature = "custom_cursor")]
                 self.update_cursors(event_loop);
@@ -693,7 +704,7 @@ impl WinitAppRunnerState {
                                 .any(|(_, w)| w.is_visible().unwrap_or(false))
                         });
 
-                        event_loop.set_control_flow(if visible {
+                        event_loop.set_control_flow(if visible && !winit_unpaced() {
                             ControlFlow::Wait
                         } else {
                             ControlFlow::Poll

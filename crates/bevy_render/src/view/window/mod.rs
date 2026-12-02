@@ -89,6 +89,9 @@ pub struct ExtractedWindow {
     /// to CPU memory.
     pub swap_chain_texture_view: Option<TextureView>,
     pub swap_chain_texture: Option<SurfaceTexture>,
+    /// With late acquire ([`late_acquire`]), the offscreen texture this frame renders into in place
+    /// of the swap chain texture; [`present_late`] copies it to the swap chain at present.
+    pub late_texture: Option<wgpu::Texture>,
     pub swap_chain_texture_format: Option<TextureFormat>,
     /// This is an srgb view of [`ExtractedWindow::swap_chain_texture_format`]
     /// so that in shaders we are always in linear space.
@@ -187,6 +190,7 @@ fn extract_windows(
                     present_mode: window.present_mode,
                     desired_maximum_frame_latency: window.desired_maximum_frame_latency,
                     swap_chain_texture: None,
+                    late_texture: None,
                     swap_chain_texture_view: None,
                     size_changed: false,
                     swap_chain_texture_format: None,
@@ -331,6 +335,60 @@ pub struct SurfaceData {
     /// The color spaces the surface can provide, refreshed by
     /// [`SurfaceData::renegotiate`] whenever the surface is reconfigured.
     supported_color_spaces: SurfaceColorSpaces,
+    /// With [`late_acquire`]: the offscreen texture frames render into, and its view.
+    offscreen: Option<(wgpu::Texture, TextureView)>,
+}
+
+/// Late swap chain acquire (`BEVY_LATE_ACQUIRE=1`): frames render into an offscreen texture, and the
+/// swap chain texture is only acquired at present, after the frame's work is submitted, then the
+/// offscreen texture is copied into it (as Godot does). The swap chain textures are then held for
+/// the GPU work and the display only, not for the CPU's encoding as well: on macOS, where
+/// `CAMetalLayer` has at most 3 drawables and the compositor frees them on vsync, acquiring early
+/// makes frames that take more than one refresh wait for the next one.
+pub fn late_acquire() -> bool {
+    static LATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LATE.get_or_init(|| std::env::var("BEVY_LATE_ACQUIRE").is_ok_and(|v| v == "1"))
+}
+
+/// Acquires the swap chain texture of a window that rendered into its offscreen texture (see
+/// [`late_acquire`]), copies the frame into it, and presents it.
+pub(crate) fn present_late(
+    window: &mut ExtractedWindow,
+    surface_data: &SurfaceData,
+    render_device: &RenderDevice,
+    queue: &RenderQueue,
+) {
+    let Some(texture) = window.late_texture.take() else {
+        return;
+    };
+    let surface = &surface_data.surface;
+    let frame = match surface.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(frame)
+        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+        wgpu::CurrentSurfaceTexture::Outdated => {
+            render_device.configure_surface(surface, &surface_data.configuration);
+            return;
+        }
+        other => {
+            info_once!("Couldn't get swap chain texture at present: {other:?}");
+            return;
+        }
+    };
+    if frame.texture.size() == texture.size() {
+        let mut encoder =
+            render_device
+                .wgpu_device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("late_acquire_copy"),
+                });
+        encoder.copy_texture_to_texture(
+            texture.as_image_copy(),
+            frame.texture.as_image_copy(),
+            texture.size(),
+        );
+        queue.submit([encoder.finish()]);
+    }
+    SurfaceTexture::from(frame).present(queue);
 }
 
 impl SurfaceData {
@@ -451,6 +509,56 @@ pub fn prepare_windows(
             continue;
         };
 
+        if late_acquire()
+            && surface_data
+                .configuration
+                .usage
+                .contains(TextureUsages::COPY_DST)
+        {
+            let config = surface_data.configuration.clone();
+            let view_format = surface_data.texture_view_format.unwrap_or(config.format);
+            let stale = surface_data.offscreen.as_ref().is_none_or(|(t, _)| {
+                t.width() != config.width
+                    || t.height() != config.height
+                    || t.format() != config.format
+            });
+            if stale {
+                let view_formats: Vec<TextureFormat> =
+                    surface_data.texture_view_format.into_iter().collect();
+                let texture =
+                    render_device
+                        .wgpu_device()
+                        .create_texture(&wgpu::TextureDescriptor {
+                            label: Some("late_acquire_offscreen"),
+                            size: wgpu::Extent3d {
+                                width: config.width.max(1),
+                                height: config.height.max(1),
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: config.format,
+                            usage: TextureUsages::RENDER_ATTACHMENT
+                                | TextureUsages::COPY_SRC
+                                | TextureUsages::TEXTURE_BINDING,
+                            view_formats: &view_formats,
+                        });
+                let view = TextureView::from(texture.create_view(&TextureViewDescriptor {
+                    format: Some(view_format),
+                    ..default()
+                }));
+                surface_data.offscreen = Some((texture, view));
+            }
+            let (texture, view) = surface_data.offscreen.as_ref().unwrap();
+            let config = &config;
+            window.swap_chain_texture_view_format = Some(view_format);
+            window.swap_chain_texture_view = Some(view.clone());
+            window.late_texture = Some(texture.clone());
+            window.swap_chain_texture_format = Some(config.format);
+            continue;
+        }
+
         // We didn't present the previous frame, so we can keep using our existing swapchain texture.
         if window.has_swapchain_texture()
             && !window.size_changed
@@ -521,7 +629,9 @@ pub fn prepare_windows(
                 };
                 window.set_swapchain_texture(frame, surface_data.texture_view_format);
             }
-            wgpu::CurrentSurfaceTexture::Occluded => {}
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                info_once!("Swap chain texture not acquired: the window is occluded");
+            }
             other => {
                 bevy_log::error!("Couldn't get swap chain texture: {other:?}");
             }
@@ -821,7 +931,11 @@ pub fn create_surfaces(
                 color_space: negotiated.color_space,
                 width: window.physical_width,
                 height: window.physical_height,
-                usage: TextureUsages::RENDER_ATTACHMENT,
+                usage: if late_acquire() && caps.usages.contains(TextureUsages::COPY_DST) {
+                    TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST
+                } else {
+                    TextureUsages::RENDER_ATTACHMENT
+                },
                 present_mode,
                 desired_maximum_frame_latency: window
                     .desired_maximum_frame_latency
@@ -848,6 +962,7 @@ pub fn create_surfaces(
                 texture_view_format,
                 resolved_color_space: negotiated.resolved,
                 supported_color_spaces,
+                offscreen: None,
             });
             continue;
         };
