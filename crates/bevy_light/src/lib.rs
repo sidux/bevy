@@ -515,6 +515,17 @@ pub fn check_dir_light_mesh_visibility(
     });
 }
 
+/// On a [`PointLight`] or [`SpotLight`]: its shadow views choose each mesh's [`VisibilityRange`] (LOD level) by the
+/// mesh's distance from the light, not from the [`ShadowLodOrigin`] (by default the camera).
+///
+/// A static light then keeps the same LOD levels in its shadow maps however the camera moves, so its maps can be
+/// cached (see `ShadowMapCaching`); with camera-chosen levels every LOD switch in the light's range changes what it
+/// draws. A cube shadow face of `n` texels covers 90 degrees, so a LOD chosen for a camera's pixel at a given
+/// distance is usually finer than the shadow map can show at the same distance from the light.
+#[derive(Component, Clone, Copy, Debug, Default, Reflect)]
+#[reflect(Component, Default, Debug, Clone)]
+pub struct ShadowLodFromLight;
+
 /// Updates the visibility for [`PointLight`]s and [`SpotLight`]s so that shadow
 /// map rendering can work.
 ///
@@ -528,6 +539,7 @@ pub fn check_point_light_mesh_visibility(
         &CubemapFrusta,
         &mut CubemapVisibleEntities,
         Option<&RenderLayers>,
+        Has<ShadowLodFromLight>,
     )>,
     mut spot_lights: Query<(
         &SpotLight,
@@ -535,6 +547,7 @@ pub fn check_point_light_mesh_visibility(
         &Frustum,
         &mut VisibleMeshEntities,
         Option<&RenderLayers>,
+        Has<ShadowLodFromLight>,
     )>,
     mut visible_entity_query: Query<
         (
@@ -544,7 +557,7 @@ pub fn check_point_light_mesh_visibility(
             Option<&RenderLayers>,
             Option<&Aabb>,
             Option<&GlobalTransform>,
-            Has<VisibilityRange>,
+            Option<&VisibilityRange>,
             Has<NoFrustumCulling>,
         ),
         (
@@ -584,6 +597,7 @@ pub fn check_point_light_mesh_visibility(
                 cubemap_frusta,
                 mut cubemap_visible_entities,
                 maybe_view_mask,
+                lod_from_light,
             )) = point_lights.get_mut(light_entity)
             {
                 // NOTE: If shadow mapping is disabled for the light then it must have no visible entities
@@ -607,7 +621,7 @@ pub fn check_point_light_mesh_visibility(
                         maybe_entity_mask,
                         maybe_aabb,
                         maybe_transform,
-                        has_visibility_range,
+                        maybe_range,
                         has_no_frustum_culling,
                     )| {
                         if !inherited_visibility.get() {
@@ -617,15 +631,28 @@ pub fn check_point_light_mesh_visibility(
                         if !view_mask.intersects(entity_mask) {
                             return;
                         }
-                        if has_visibility_range
-                            && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
-                                shadow_lod_origin.is_none_or(|shadow_lod_origin| {
-                                    !visible_entity_ranges
-                                        .entity_is_in_range_of_view(entity, shadow_lod_origin)
+                        // Check visibility ranges: from the light (`ShadowLodFromLight`) or the LOD origin.
+                        if let Some(range) = maybe_range {
+                            let culled = if lod_from_light {
+                                let position = match (range.use_aabb, maybe_aabb, maybe_transform) {
+                                    (true, Some(aabb), Some(t)) => {
+                                        t.affine().transform_point3a(aabb.center)
+                                    }
+                                    (_, _, Some(t)) => t.translation_vec3a(),
+                                    _ => light_sphere.center,
+                                };
+                                range.is_culled(position.distance(light_sphere.center))
+                            } else {
+                                visible_entity_ranges.is_some_and(|visible_entity_ranges| {
+                                    shadow_lod_origin.is_none_or(|shadow_lod_origin| {
+                                        !visible_entity_ranges
+                                            .entity_is_in_range_of_view(entity, shadow_lod_origin)
+                                    })
                                 })
-                            })
-                        {
-                            return;
+                            };
+                            if culled {
+                                return;
+                            }
                         }
 
                         // If we have an aabb and transform, do frustum culling
@@ -674,8 +701,14 @@ pub fn check_point_light_mesh_visibility(
             }
 
             // Spot lights
-            if let Ok((point_light, transform, frustum, mut visible_entities, maybe_view_mask)) =
-                spot_lights.get_mut(light_entity)
+            if let Ok((
+                point_light,
+                transform,
+                frustum,
+                mut visible_entities,
+                maybe_view_mask,
+                lod_from_light,
+            )) = spot_lights.get_mut(light_entity)
             {
                 // NOTE: If shadow mapping is disabled for the light then it must have no visible entities
                 if !point_light.shadow_maps_enabled {
@@ -698,7 +731,7 @@ pub fn check_point_light_mesh_visibility(
                         maybe_entity_mask,
                         maybe_aabb,
                         maybe_transform,
-                        has_visibility_range,
+                        maybe_range,
                         has_no_frustum_culling,
                     )| {
                         if !inherited_visibility.get() {
@@ -709,16 +742,28 @@ pub fn check_point_light_mesh_visibility(
                         if !view_mask.intersects(entity_mask) {
                             return;
                         }
-                        // Check visibility ranges.
-                        if has_visibility_range
-                            && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
-                                shadow_lod_origin.is_none_or(|shadow_lod_origin| {
-                                    !visible_entity_ranges
-                                        .entity_is_in_range_of_view(entity, shadow_lod_origin)
+                        // Check visibility ranges: from the light (`ShadowLodFromLight`) or the LOD origin.
+                        if let Some(range) = maybe_range {
+                            let culled = if lod_from_light {
+                                let position = match (range.use_aabb, maybe_aabb, maybe_transform) {
+                                    (true, Some(aabb), Some(t)) => {
+                                        t.affine().transform_point3a(aabb.center)
+                                    }
+                                    (_, _, Some(t)) => t.translation_vec3a(),
+                                    _ => light_sphere.center,
+                                };
+                                range.is_culled(position.distance(light_sphere.center))
+                            } else {
+                                visible_entity_ranges.is_some_and(|visible_entity_ranges| {
+                                    shadow_lod_origin.is_none_or(|shadow_lod_origin| {
+                                        !visible_entity_ranges
+                                            .entity_is_in_range_of_view(entity, shadow_lod_origin)
+                                    })
                                 })
-                            })
-                        {
-                            return;
+                            };
+                            if culled {
+                                return;
+                            }
                         }
 
                         if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
