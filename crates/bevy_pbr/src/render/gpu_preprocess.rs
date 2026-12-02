@@ -79,7 +79,7 @@ use crate::{
     PreviousMeshInputUniform,
 };
 
-use super::{ShadowView, ViewLightEntities};
+use super::{CachedShadowView, ShadowView, ViewLightEntities};
 
 /// The GPU workgroup size.
 const WORKGROUP_SIZE: usize = 64;
@@ -588,7 +588,8 @@ impl Plugin for GpuMeshPreprocessPlugin {
 /// on the CPU every frame.
 pub fn allocate_uniforms(
     current_view: ViewQuery<Option<&ViewLightEntities>, Without<SkipGpuPreprocess>>,
-    view_query: Query<&ExtractedView, Without<SkipGpuPreprocess>>,
+    // (Views whose shadow map the cache kept draw nothing this frame: nothing to prepare for them.)
+    view_query: Query<&ExtractedView, (Without<SkipGpuPreprocess>, Without<CachedShadowView>)>,
     light_query: Query<&LightEntity>,
     batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
     pipeline_cache: Res<PipelineCache>,
@@ -713,7 +714,8 @@ pub fn allocate_uniforms(
 /// instance every frame.
 pub fn unpack_bins(
     current_view: ViewQuery<Option<&ViewLightEntities>, Without<SkipGpuPreprocess>>,
-    view_query: Query<&ExtractedView, Without<SkipGpuPreprocess>>,
+    // (Views whose shadow map the cache kept draw nothing this frame: nothing to prepare for them.)
+    view_query: Query<&ExtractedView, (Without<SkipGpuPreprocess>, Without<CachedShadowView>)>,
     light_query: Query<&LightEntity>,
     batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
     pipeline_cache: Res<PipelineCache>,
@@ -797,7 +799,7 @@ pub fn early_gpu_preprocess(
             Has<NoIndirectDrawing>,
             Has<OcclusionCulling>,
         ),
-        Without<SkipGpuPreprocess>,
+        (Without<SkipGpuPreprocess>, Without<CachedShadowView>),
     >,
     light_query: Query<&LightEntity>,
     batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
@@ -1143,7 +1145,7 @@ pub fn late_gpu_preprocess(
 /// The early prepass is the prepass that draws objects that were visible in the
 /// previous frame.
 pub fn early_prepass_build_indirect_parameters(
-    current_view: ViewQuery<&ExtractedView>,
+    current_view: ViewQuery<&ExtractedView, Without<CachedShadowView>>,
     preprocess_pipelines: Res<PreprocessPipelines>,
     build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
     pipeline_cache: Res<PipelineCache>,
@@ -1170,7 +1172,7 @@ pub fn early_prepass_build_indirect_parameters(
 /// the previous frame but became visible this frame (disocclusions). It'll be
 /// skipped if occlusion culling is disabled.
 pub fn late_prepass_build_indirect_parameters(
-    current_view: ViewQuery<&ExtractedView>,
+    current_view: ViewQuery<&ExtractedView, Without<CachedShadowView>>,
     preprocess_pipelines: Res<PreprocessPipelines>,
     build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
     pipeline_cache: Res<PipelineCache>,
