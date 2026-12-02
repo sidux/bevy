@@ -7,9 +7,9 @@
 //! In the main world, [`update_shadow_map_cache_state`] counts, for each shadowed point and spot light, the frames in
 //! which nothing that affects its map changed: the light itself (transform, parameters), the set of meshes visible to
 //! it, the transform, mesh or visibility of any of those meshes, or any mesh asset (a mesh may be re-uploaded). A
-//! light becomes cacheable once that count reaches [`ShadowMapCaching::settle_frames`]: the delay leaves time for
-//! render pipelines that compile asynchronously, so that a map is never frozen while some of its casters are still
-//! missing.
+//! light becomes cacheable once that count reaches [`ShadowMapCaching::settle_frames`]. No map is reused while a
+//! render pipeline is still compiling (a caster whose pipeline is not ready is not drawn), so that a map is never
+//! frozen while some of its casters are still missing.
 //!
 //! In the render world, a light view gets [`CachedShadowView`] when its light is cacheable and its map still lives in
 //! the same texture layer as in the previous frame; the shadow passes skip such views.
@@ -51,7 +51,7 @@ impl Default for ShadowMapCaching {
             settle_frames: std::env::var("BEVY_SHADOW_CACHE_SETTLE")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(120),
+                .unwrap_or(8),
         }
     }
 }
@@ -201,7 +201,7 @@ pub fn extract_shadow_map_cacheable(
         >,
     >,
 ) {
-    let settle = caching.as_deref().map(|c| c.settle_frames).unwrap_or(120);
+    let settle = caching.as_deref().map(|c| c.settle_frames).unwrap_or(8);
     for (render_entity, state) in &lights {
         let Ok(mut entity) = commands.get_entity(render_entity) else {
             continue;
@@ -230,6 +230,7 @@ pub fn mark_cached_shadow_views(
     frozen_cascades: Query<&FrozenCascades>,
     shadow_bindings: Query<&ViewShadowBindings>,
     clusterable: Option<Res<GlobalClusterableObjectMeta>>,
+    pipeline_cache: Option<Res<bevy_render::render_resource::PipelineCache>>,
     mut previous: Local<EntityHashMap<MapSlot>>,
     mut seen: Local<EntityHashMap<MapSlot>>,
     mut previous_cascades: Local<EntityHashMap<MapSlot>>,
@@ -245,6 +246,10 @@ pub fn mark_cached_shadow_views(
         .map(|b| b.directional_light_depth_texture.id());
     seen.clear();
     seen_cascades.clear();
+    // A pipeline still compiling may belong to a shadow caster that was not drawn: reuse nothing, render every map.
+    let compiling = pipeline_cache
+        .as_deref()
+        .is_some_and(|cache| cache.waiting_pipelines().next().is_some());
     let mark = |commands: &mut Commands, view: Entity, reuse: bool, was_cached: bool| {
         if reuse && !was_cached {
             commands.entity(view).insert(CachedShadowView);
@@ -271,9 +276,10 @@ pub fn mark_cached_shadow_views(
                     layer: Some(cascade_views),
                 };
                 seen_cascades.insert(view, slot);
-                let reuse = frozen_cascades
-                    .get(light_entity)
-                    .is_ok_and(|f| f.0 & (1 << cascade_index) != 0)
+                let reuse = !compiling
+                    && frozen_cascades
+                        .get(light_entity)
+                        .is_ok_and(|f| f.0 & (1 << cascade_index) != 0)
                     && slot.texture.is_some()
                     && previous_cascades.get(&view) == Some(&slot);
                 mark(&mut commands, view, reuse, was_cached);
@@ -287,7 +293,8 @@ pub fn mark_cached_shadow_views(
                 .and_then(|c| c.entity_to_index.get(&light_entity).copied()),
         };
         seen.insert(light_entity, slot);
-        let reuse = cacheable.get(light_entity).is_ok()
+        let reuse = !compiling
+            && cacheable.get(light_entity).is_ok()
             && texture.is_some()
             && previous.get(&light_entity) == Some(&slot);
         mark(&mut commands, view, reuse, was_cached);
