@@ -103,7 +103,9 @@ impl PersistentGpuBufferable for Arc<[u8]> {
     type Metadata = ();
 
     fn size_in_bytes(&self) -> usize {
-        self.len()
+        // Buffer writes must be multiples of COPY_BUFFER_ALIGNMENT (4 bytes): a mesh whose triangle index count is not
+        // gets up to 3 unused bytes after its indices (index ids are byte offsets, so nothing refers to them).
+        self.len().next_multiple_of(4)
     }
 
     fn write_bytes_le(
@@ -112,7 +114,7 @@ impl PersistentGpuBufferable for Arc<[u8]> {
         mut buffer_slice: WriteOnly<[u8]>,
         _: BufferAddress,
     ) {
-        buffer_slice.copy_from_slice(self);
+        buffer_slice.slice(..self.len()).copy_from_slice(self);
     }
 }
 
