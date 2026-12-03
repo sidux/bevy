@@ -560,11 +560,76 @@ pub fn check_dir_light_mesh_visibility(
 #[reflect(Component, Default, Debug, Clone)]
 pub struct ShadowLodFromLight;
 
+/// What [`check_point_light_mesh_visibility`] keeps between runs to reuse the visible meshes of unchanged lights.
+#[derive(Default)]
+pub struct ShadowVisibilityReuse {
+    /// The lights whose visible meshes were computed or kept on the previous run.
+    lights: EntityHashSet,
+    /// How many shadow casters there were on the previous run.
+    casters: usize,
+    /// The casters visible to a kept light, a bit per entity index.
+    bits: Vec<u64>,
+}
+
+/// The change checks behind [`ShadowVisibilityReuse`].
+type ShadowVisibilityChanges<'w, 's> = (
+    Query<
+        'w,
+        's,
+        (),
+        Or<(
+            Changed<PointLight>,
+            Changed<SpotLight>,
+            Changed<GlobalTransform>,
+            Changed<RenderLayers>,
+            Changed<CubemapFrusta>,
+            Changed<Frustum>,
+            Added<ShadowLodFromLight>,
+        )>,
+    >,
+    Query<
+        'w,
+        's,
+        (),
+        (
+            With<Mesh3d>,
+            Or<(
+                Changed<GlobalTransform>,
+                Changed<InheritedVisibility>,
+                Changed<Aabb>,
+                Changed<VisibilityRange>,
+                Changed<RenderLayers>,
+                Added<NoFrustumCulling>,
+                Added<NotShadowCaster>,
+                Added<NoCpuCulling>,
+                Added<Mesh3d>,
+            )>,
+        ),
+    >,
+    Query<'w, 's, (), (With<Mesh3d>, With<VisibilityRange>, Without<NotShadowCaster>)>,
+    (
+        RemovedComponents<'w, 's, Mesh3d>,
+        RemovedComponents<'w, 's, NotShadowCaster>,
+        RemovedComponents<'w, 's, NoCpuCulling>,
+        RemovedComponents<'w, 's, RenderLayers>,
+        RemovedComponents<'w, 's, Aabb>,
+        RemovedComponents<'w, 's, VisibilityRange>,
+        RemovedComponents<'w, 's, NoFrustumCulling>,
+        RemovedComponents<'w, 's, ShadowLodFromLight>,
+    ),
+);
+
 /// Updates the visibility for [`PointLight`]s and [`SpotLight`]s so that shadow
 /// map rendering can work.
 ///
 /// This only processes entities without [`NoCpuCulling`]. Entities with
 /// [`NoCpuCulling`] receive no view-specific processing in the main world.
+///
+/// A light that was processed on the previous run keeps its visible meshes when neither it nor any shadow caster
+/// changed since (transform, visibility, bounds, render layers, visibility range, caster set), and the meshes'
+/// visibility ranges do not depend on the camera (the light has [`ShadowLodFromLight`], or no caster has a
+/// [`VisibilityRange`]): its meshes are only marked visible again, and its visible-entity lists are left untouched
+/// (so they are not extracted again either). `BEVY_NO_SHADOW_VIS_REUSE` turns this off, for A/B measurements.
 pub fn check_point_light_mesh_visibility(
     visible_point_lights: Query<&VisibleEntities>,
     mut point_lights: Query<(
@@ -608,8 +673,40 @@ pub fn check_point_light_mesh_visibility(
     mut cubemap_visible_entities_queue: Local<Parallel<[Vec<Entity>; 6]>>,
     mut spot_visible_entities_queue: Local<Parallel<Vec<Entity>>>,
     mut checked_lights: Local<EntityHashSet>,
+    (changed_lights, changed_casters, ranged_casters, mut removed): ShadowVisibilityChanges,
+    mut reuse: Local<ShadowVisibilityReuse>,
 ) {
     checked_lights.clear();
+
+    // Whether anything that decides a light's visible meshes changed since the previous run, for any light.
+    let removed_any = [
+        removed.0.is_empty(),
+        removed.1.is_empty(),
+        removed.2.is_empty(),
+        removed.3.is_empty(),
+        removed.4.is_empty(),
+        removed.5.is_empty(),
+        removed.6.is_empty(),
+        removed.7.is_empty(),
+    ]
+    .contains(&false);
+    removed.0.clear();
+    removed.1.clear();
+    removed.2.clear();
+    removed.3.clear();
+    removed.4.clear();
+    removed.5.clear();
+    removed.6.clear();
+    removed.7.clear();
+    let casters = visible_entity_query.iter().len();
+    let reuse_enabled = std::env::var_os("BEVY_NO_SHADOW_VIS_REUSE").is_none();
+    let casters_changed =
+        !reuse_enabled || removed_any || casters != reuse.casters || !changed_casters.is_empty();
+    reuse.casters = casters;
+    let ranges_from_camera = !ranged_casters.is_empty();
+    let previous_lights = mem::take(&mut reuse.lights);
+    let mut kept_any = false;
+    reuse.bits.clear();
 
     let shadow_lod_origin = get_shadow_lod_origin(
         camera_query.transmute_lens_filtered(),
@@ -636,6 +733,18 @@ pub fn check_point_light_mesh_visibility(
             {
                 // NOTE: If shadow mapping is disabled for the light then it must have no visible entities
                 if !point_light.shadow_maps_enabled {
+                    continue;
+                }
+                reuse.lights.insert(light_entity);
+                if !casters_changed
+                    && (lod_from_light || !ranges_from_camera)
+                    && previous_lights.contains(&light_entity)
+                    && !changed_lights.contains(light_entity)
+                {
+                    for visible in cubemap_visible_entities.iter() {
+                        mark_entities(&mut reuse.bits, &visible.entities);
+                    }
+                    kept_any = true;
                     continue;
                 }
 
@@ -748,6 +857,16 @@ pub fn check_point_light_mesh_visibility(
                 if !point_light.shadow_maps_enabled {
                     continue;
                 }
+                reuse.lights.insert(light_entity);
+                if !casters_changed
+                    && (lod_from_light || !ranges_from_camera)
+                    && previous_lights.contains(&light_entity)
+                    && !changed_lights.contains(light_entity)
+                {
+                    mark_entities(&mut reuse.bits, &visible_entities.entities);
+                    kept_any = true;
+                    continue;
+                }
 
                 let view_mask = maybe_view_mask.unwrap_or_default();
                 let light_sphere = Sphere {
@@ -830,6 +949,30 @@ pub fn check_point_light_mesh_visibility(
                 visible_entities.entities.sort_unstable();
             }
         }
+    }
+
+    // The meshes of kept lights are visible again this frame.
+    if kept_any {
+        let bits = &reuse.bits;
+        visible_entity_query
+            .par_iter_mut()
+            .for_each(|(entity, _, mut view_visibility, ..)| {
+                let i = entity.index_u32() as usize;
+                if bits.get(i / 64).is_some_and(|word| word & (1 << (i % 64)) != 0) {
+                    view_visibility.set_visible();
+                }
+            });
+    }
+}
+
+/// Sets the bits of `entities` (by entity index) in `bits`.
+fn mark_entities(bits: &mut Vec<u64>, entities: &[Entity]) {
+    for entity in entities {
+        let i = entity.index_u32() as usize;
+        if bits.len() <= i / 64 {
+            bits.resize(i / 64 + 1, 0);
+        }
+        bits[i / 64] |= 1 << (i % 64);
     }
 }
 

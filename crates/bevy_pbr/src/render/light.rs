@@ -430,6 +430,13 @@ pub fn extract_lights(
     )>,
     mut all_lights_found: Local<EntityHashSet>,
     mut rect_light_missing_luts_warning_emitted: Local<bool>,
+    shadowed_lights: Extract<
+        Query<(
+            RenderEntity,
+            &ViewVisibility,
+            AnyOf<(&PointLight, &SpotLight, &DirectionalLight)>,
+        )>,
+    >,
     system_change_tick: SystemChangeTick,
 ) {
     let mapper = &visibility_extraction_system_param.mapper;
@@ -920,6 +927,18 @@ pub fn extract_lights(
             MainEntity::from(main_entity),
             maybe_render_layers.unwrap_or_default().clone(),
         ));
+    }
+
+    // A visible shadowed light that did not change keeps its shadow-map tables: the main world may leave its
+    // visible-entity lists untouched (see `check_point_light_mesh_visibility`).
+    for (render_entity, view_visibility, (point, spot, directional)) in &shadowed_lights {
+        if view_visibility.get()
+            && (point.is_some_and(|l| l.shadow_maps_enabled)
+                || spot.is_some_and(|l| l.shadow_maps_enabled)
+                || directional.is_some_and(|l| l.shadow_maps_enabled))
+        {
+            all_lights_found.insert(render_entity);
+        }
     }
 
     // Clear out any shadow maps that correspond to lights that have become
