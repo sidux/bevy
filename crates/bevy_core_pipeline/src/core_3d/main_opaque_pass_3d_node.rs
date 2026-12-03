@@ -10,13 +10,54 @@ use bevy_log::info_span;
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
-    render_phase::ViewBinnedRenderPhases,
+    render_phase::{BinnedRenderPhase, TrackedRenderPass, ViewBinnedRenderPhases},
     render_resource::{PipelineCache, RenderPassDescriptor, StoreOp},
     renderer::{RenderContext, ViewQuery},
     view::{ExtractedView, ViewDepthStencilTexture, ViewTarget, ViewUniformOffset},
 };
 
 use super::AlphaMask3d;
+
+pub(crate) fn render_opaque_pass_3d<'a>(
+    render_pass: &mut TrackedRenderPass<'a>,
+    world: &'a World,
+    view_entity: Entity,
+    opaque_phase: &BinnedRenderPhase<Opaque3d>,
+    alpha_mask_phase: &BinnedRenderPhase<AlphaMask3d>,
+    skybox_pipeline: Option<&SkyboxPipelineId>,
+    skybox_bind_group: Option<&'a SkyboxBindGroup>,
+    view_uniform_offset: &ViewUniformOffset,
+    pipeline_cache: &'a PipelineCache,
+) {
+    if !opaque_phase.is_empty() {
+        #[cfg(feature = "trace")]
+        let _opaque_main_pass_3d_span = info_span!("opaque_main_pass_3d").entered();
+        if let Err(err) = opaque_phase.render(render_pass, world, view_entity) {
+            error!("Error encountered while rendering the opaque phase {err:?}");
+        }
+    }
+
+    if !alpha_mask_phase.is_empty() {
+        #[cfg(feature = "trace")]
+        let _alpha_mask_main_pass_3d_span = info_span!("alpha_mask_main_pass_3d").entered();
+        if let Err(err) = alpha_mask_phase.render(render_pass, world, view_entity) {
+            error!("Error encountered while rendering the alpha mask phase {err:?}");
+        }
+    }
+
+    if let (Some(skybox_pipeline), Some(SkyboxBindGroup(skybox_bind_group))) =
+        (skybox_pipeline, skybox_bind_group)
+        && let Some(pipeline) = pipeline_cache.get_render_pipeline(skybox_pipeline.0)
+    {
+        render_pass.set_render_pipeline(pipeline);
+        render_pass.set_bind_group(
+            0,
+            &skybox_bind_group.0,
+            &[view_uniform_offset.offset, skybox_bind_group.1],
+        );
+        render_pass.draw(0..3, 0..1);
+    }
+}
 
 pub fn main_opaque_pass_3d(
     world: &World,
@@ -79,35 +120,16 @@ pub fn main_opaque_pass_3d(
     {
         render_pass.set_camera_viewport(&viewport);
     }
-
-    if !opaque_phase.is_empty() {
-        #[cfg(feature = "trace")]
-        let _opaque_main_pass_3d_span = info_span!("opaque_main_pass_3d").entered();
-        if let Err(err) = opaque_phase.render(&mut render_pass, world, view_entity) {
-            error!("Error encountered while rendering the opaque phase {err:?}");
-        }
-    }
-
-    if !alpha_mask_phase.is_empty() {
-        #[cfg(feature = "trace")]
-        let _alpha_mask_main_pass_3d_span = info_span!("alpha_mask_main_pass_3d").entered();
-        if let Err(err) = alpha_mask_phase.render(&mut render_pass, world, view_entity) {
-            error!("Error encountered while rendering the alpha mask phase {err:?}");
-        }
-    }
-
-    if let (Some(skybox_pipeline), Some(SkyboxBindGroup(skybox_bind_group))) =
-        (skybox_pipeline, skybox_bind_group)
-        && let Some(pipeline) = pipeline_cache.get_render_pipeline(skybox_pipeline.0)
-    {
-        render_pass.set_render_pipeline(pipeline);
-        render_pass.set_bind_group(
-            0,
-            &skybox_bind_group.0,
-            &[view_uniform_offset.offset, skybox_bind_group.1],
-        );
-        render_pass.draw(0..3, 0..1);
-    }
-
+    render_opaque_pass_3d(
+        &mut render_pass,
+        world,
+        view_entity,
+        opaque_phase,
+        alpha_mask_phase,
+        skybox_pipeline,
+        skybox_bind_group,
+        view_uniform_offset,
+        &pipeline_cache,
+    );
     pass_span.end(&mut render_pass);
 }
