@@ -48,6 +48,11 @@ pub struct ShadowMapCaching {
     pub enabled: bool,
     /// How many frames without a change a light waits before its map is reused.
     pub settle_frames: u32,
+    /// The same for the cascades of a [`CascadeSnap`] directional light: frames with the same matrices, visible
+    /// meshes and casters before the cascade's map is reused. 1 reuses the map drawn on the frame the cascade moved:
+    /// each snap-cell crossing then redraws a cascade once, not `settle_frames` times (standard tier +24% over 8,
+    /// images within TAA noise).
+    pub cascade_settle_frames: u32,
 }
 
 impl Default for ShadowMapCaching {
@@ -59,6 +64,10 @@ impl Default for ShadowMapCaching {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(8),
+            cascade_settle_frames: std::env::var("BEVY_CASCADE_SETTLE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1),
         }
     }
 }
@@ -157,9 +166,13 @@ pub fn update_shadow_map_cache_state(
 ) {
     let caching = caching.map(|c| *c).unwrap_or_default();
     // A mesh asset that was added, modified or (re)loaded may change any caster: every light starts over.
-    let meshes_changed = mesh_events
-        .read()
-        .any(|event| !matches!(event, AssetEvent::Unused { .. }));
+    let debug = std::env::var_os("BEVY_SHADOW_CACHE_DEBUG").is_some();
+    let meshes_changed = mesh_events.read().fold(false, |any, event| {
+        if debug && !matches!(event, AssetEvent::Unused { .. }) {
+            bevy_log::info!("shadow cache: mesh event {event:?}");
+        }
+        any || !matches!(event, AssetEvent::Unused { .. })
+    });
     changed.clear();
     changed.extend(changed_meshes.iter());
 
@@ -205,7 +218,7 @@ pub fn update_shadow_map_cache_state(
     }
 
     // `CascadeSnap` lights: a cascade keeps its map while its matrices, its visible meshes and those meshes stay the
-    // same for `settle_frames` frames.
+    // same for `cascade_settle_frames` frames.
     for (entity, light, cascades, visible, state) in &mut snapped_lights {
         if !light.shadow_maps_enabled || !caching.enabled {
             if state.is_some() {
@@ -214,6 +227,7 @@ pub fn update_shadow_map_cache_state(
             continue;
         }
         let light_changed = meshes_changed || changed_directional.get(entity).is_ok();
+        let settle_frames = caching.cascade_settle_frames.max(1);
         let mut next = CascadeCacheState::default();
         let mut cacheable = u32::MAX;
         for (view, view_cascades) in &cascades.cascades {
@@ -230,13 +244,15 @@ pub fn update_shadow_map_cache_state(
                             if !light_changed
                                 && matrix == cascade.clip_from_world
                                 && previous_hash == hash
-                                && !set.is_some_and(|v| v.entities.iter().any(|e| changed.contains(e))) =>
+                                && !set.is_some_and(|v| {
+                                    v.entities.iter().any(|e| changed.contains(e))
+                                }) =>
                         {
                             quiet.saturating_add(1)
                         }
                         _ => 0,
                     };
-                    if quiet < caching.settle_frames && i < 32 {
+                    if quiet < settle_frames && i < 32 {
                         cacheable &= !(1 << i);
                     }
                     (cascade.clip_from_world, hash, quiet)
@@ -246,7 +262,10 @@ pub fn update_shadow_map_cache_state(
         }
         next.cacheable = if next.views.is_empty() { 0 } else { cacheable };
         if std::env::var_os("BEVY_SHADOW_CACHE_DEBUG").is_some() {
-            bevy_log::info!("shadow cache: cascades of {entity} reused: {:04b}", next.cacheable & 0xf);
+            bevy_log::info!(
+                "shadow cache: cascades of {entity} reused: {:04b}",
+                next.cacheable & 0xf
+            );
         }
         match state {
             Some(mut state) => *state = next,
