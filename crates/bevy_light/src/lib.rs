@@ -15,11 +15,15 @@ use bevy_camera::{
     },
     Camera, Camera3d, CameraUpdateSystems, RenderTarget, ShadowLodOrigin,
 };
-use bevy_ecs::{entity::EntityHashSet, prelude::*, system::QueryLens};
+use bevy_ecs::{
+    entity::{EntityHashMap, EntityHashSet},
+    prelude::*,
+    system::{QueryLens, SystemParam},
+};
 #[cfg(feature = "bevy_gizmos")]
 use bevy_gizmos::frustum::FrustumGizmoSystems;
 use bevy_log::warn_once;
-use bevy_math::Vec3A;
+use bevy_math::{Vec3A, Vec4};
 use bevy_mesh::Mesh3d;
 use bevy_reflect::prelude::*;
 use bevy_transform::{components::GlobalTransform, TransformSystems};
@@ -349,6 +353,7 @@ pub fn check_dir_light_mesh_visibility(
     mut commands: Commands,
     mut directional_lights: Query<
         (
+            Entity,
             &DirectionalLight,
             &CascadesFrusta,
             &mut CascadesVisibleEntities,
@@ -378,10 +383,29 @@ pub fn check_dir_light_mesh_visibility(
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
     mut defer_visible_entities_queue: Local<Parallel<Vec<Entity>>>,
     mut view_visible_entities_queue: Local<Parallel<Vec<Vec<Entity>>>>,
+    changed_lights: Query<
+        (),
+        (
+            With<DirectionalLight>,
+            Or<(Changed<DirectionalLight>, Changed<RenderLayers>)>,
+        ),
+    >,
+    mut caster_changes: ShadowCasterChanges,
+    mut reuse: Local<CascadeVisibilityReuse>,
 ) {
     let visible_entity_ranges = visible_entity_ranges.as_deref();
 
+    // A cascade keeps its visible meshes when its frustum and LOD origin are the same as on the previous run and
+    // nothing else changed (see `CascadeVisibilityReuse`).
+    let casters_changed = caster_changes.any();
+    let camera_ranges = !caster_changes.ranged.is_empty();
+    let unbounded_ranges = !caster_changes.ranged_unbounded.is_empty();
+    let mut previous = mem::take(&mut reuse.cascades);
+    reuse.bits.clear();
+    let mut kept_any = false;
+
     for (
+        light_entity,
         directional_light,
         frusta,
         mut visible_entities,
@@ -390,8 +414,21 @@ pub fn check_dir_light_mesh_visibility(
         cascades,
     ) in &mut directional_lights
     {
+        // (Only through `DerefMut` when the lists need fixing: an untouched component is not extracted again.)
+        let stale = visible_entities
+            .entities
+            .iter()
+            .any(|(view, cascades)| frusta.frusta.get(view).is_none_or(|f| f.len() != cascades.len()))
+            || frusta
+                .frusta
+                .keys()
+                .any(|view| !visible_entities.entities.contains_key(view));
         let mut views_to_remove = Vec::new();
-        for (view, cascade_view_entities) in &mut visible_entities.entities {
+        for (view, cascade_view_entities) in visible_entities
+            .entities
+            .iter_mut()
+            .filter(|_| stale)
+        {
             match frusta.frusta.get(view) {
                 Some(view_frusta) => {
                     cascade_view_entities.resize(view_frusta.len(), Default::default());
@@ -399,7 +436,7 @@ pub fn check_dir_light_mesh_visibility(
                 None => views_to_remove.push(*view),
             };
         }
-        for (view, frusta) in &frusta.frusta {
+        for (view, frusta) in frusta.frusta.iter().filter(|_| stale) {
             visible_entities
                 .entities
                 .entry(*view)
@@ -417,6 +454,9 @@ pub fn check_dir_light_mesh_visibility(
         }
 
         let view_mask = maybe_view_mask.unwrap_or_default();
+        let light_changed = changed_lights.contains(light_entity);
+        let mut previous_views = previous.remove(&light_entity).unwrap_or_default();
+        let mut views = EntityHashMap::default();
 
         for (view, view_frusta) in &frusta.frusta {
             // Resize any per-thread buffer left at a stale state from a prior frame.
@@ -437,6 +477,39 @@ pub fn check_dir_light_mesh_visibility(
                 })
                 .collect();
             let snapped = lod_origins.iter().any(Option::is_some);
+
+            let keys: Vec<CascadeKey> = view_frusta
+                .iter()
+                .zip(&lod_origins)
+                .map(|(frustum, origin)| (frustum.0.half_spaces.map(|h| h.normal_d()), *origin))
+                .collect();
+            let previous_keys = previous_views.remove(view);
+            let keep: SmallVec<[bool; 4]> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| {
+                    !casters_changed
+                        && !light_changed
+                        && previous_keys.as_ref().is_some_and(|p| p.get(i) == Some(key))
+                        && if key.1.is_some() {
+                            !unbounded_ranges
+                        } else {
+                            !camera_ranges
+                        }
+                })
+                .collect();
+            views.insert(*view, keys);
+            if let Some(cascades) = visible_entities.entities.get(view) {
+                for (cascade, visible) in cascades.iter().enumerate() {
+                    if keep[cascade] {
+                        mark_entities(&mut reuse.bits, &visible.entities);
+                        kept_any = true;
+                    }
+                }
+            }
+            if keep.iter().all(|kept| *kept) {
+                continue;
+            }
 
             visible_entity_query.par_iter().for_each_init(
                 || {
@@ -490,7 +563,7 @@ pub fn check_dir_light_mesh_visibility(
                             .zip(view_visible_entities_local_queue.iter_mut())
                             .enumerate()
                         {
-                            if !in_cascade_range(cascade) {
+                            if keep[cascade] || !in_cascade_range(cascade) {
                                 continue;
                             }
                             // Disable near-plane culling, as a shadow caster could lie before the near plane.
@@ -508,9 +581,12 @@ pub fn check_dir_light_mesh_visibility(
                         }
                     } else {
                         defer_visible_entities_local_queue.push(entity);
-                        for frustum_visible_entities in view_visible_entities_local_queue.iter_mut()
+                        for (cascade, frustum_visible_entities) in
+                            view_visible_entities_local_queue.iter_mut().enumerate()
                         {
-                            frustum_visible_entities.push(entity);
+                            if !keep[cascade] {
+                                frustum_visible_entities.push(entity);
+                            }
                         }
                     }
                 },
@@ -522,6 +598,7 @@ pub fn check_dir_light_mesh_visibility(
                 .unwrap()
                 .iter_mut()
                 .enumerate()
+                .filter(|(cascade, _)| !keep[*cascade])
             {
                 view_dest.entities.clear();
                 for thread_entity_queue in view_visible_entities_queue.iter_mut() {
@@ -533,12 +610,29 @@ pub fn check_dir_light_mesh_visibility(
                 view_dest.entities.sort_unstable();
             }
         }
+        reuse.cascades.insert(light_entity, views);
     }
 
     // Defer marking view visibility so this system can run in parallel with check_point_light_mesh_visibility
     // TODO: use resource to avoid unnecessary memory alloc
     let mut defer_queue = mem::take(defer_visible_entities_queue.deref_mut());
+    let kept_bits = kept_any.then(|| reuse.bits.clone());
     commands.queue(move |world: &mut World| {
+        // The meshes of kept cascades, in one pass.
+        if let Some(bits) = kept_bits {
+            let mut query = world.query_filtered::<(Entity, &mut ViewVisibility), (
+                Without<NotShadowCaster>,
+                Without<DirectionalLight>,
+                Without<NoCpuCulling>,
+                With<Mesh3d>,
+            )>();
+            for (entity, mut view_visibility) in query.iter_mut(world) {
+                let i = entity.index_u32() as usize;
+                if bits.get(i / 64).is_some_and(|word| word & (1 << (i % 64)) != 0) {
+                    view_visibility.set_visible();
+                }
+            }
+        }
         let mut query = world.query::<&mut ViewVisibility>();
         for entities in defer_queue.iter_mut() {
             let mut iter = query.iter_many_mut(world, entities.iter()).matched();
@@ -560,34 +654,35 @@ pub fn check_dir_light_mesh_visibility(
 #[reflect(Component, Default, Debug, Clone)]
 pub struct ShadowLodFromLight;
 
+/// A directional cascade's frustum planes and LOD origin (`CascadeSnap`).
+type CascadeKey = ([Vec4; 6], Option<Vec3A>);
+
+/// What [`check_dir_light_mesh_visibility`] keeps between runs: per light and view, each cascade's frustum and LOD
+/// origin. A cascade whose frustum and origin did not change (a [`CascadeSnap`] cascade while the camera stays in its
+/// grid cell), with no caster changed, keeps its visible meshes: they are only marked visible again. A cascade whose
+/// LOD levels follow the camera (no snapped origin) is kept only when no caster has a [`VisibilityRange`].
+#[derive(Default)]
+pub struct CascadeVisibilityReuse {
+    cascades: EntityHashMap<EntityHashMap<Vec<CascadeKey>>>,
+    /// The casters visible to a kept cascade, a bit per entity index.
+    bits: Vec<u64>,
+}
+
 /// What [`check_point_light_mesh_visibility`] keeps between runs to reuse the visible meshes of unchanged lights.
 #[derive(Default)]
 pub struct ShadowVisibilityReuse {
     /// The lights whose visible meshes were computed or kept on the previous run.
     lights: EntityHashSet,
-    /// How many shadow casters there were on the previous run.
-    casters: usize,
     /// The casters visible to a kept light, a bit per entity index.
     bits: Vec<u64>,
 }
 
-/// The change checks behind [`ShadowVisibilityReuse`].
-type ShadowVisibilityChanges<'w, 's> = (
-    Query<
-        'w,
-        's,
-        (),
-        Or<(
-            Changed<PointLight>,
-            Changed<SpotLight>,
-            Changed<GlobalTransform>,
-            Changed<RenderLayers>,
-            Changed<CubemapFrusta>,
-            Changed<Frustum>,
-            Added<ShadowLodFromLight>,
-        )>,
-    >,
-    Query<
+/// Whether any shadow caster changed since the previous run of the system that holds it: a caster added or removed,
+/// or its transform, visibility, bounds, render layers or visibility range changed. For the shadow visibility systems
+/// to keep what they found on the previous run.
+#[derive(SystemParam)]
+pub struct ShadowCasterChanges<'w, 's> {
+    changed: Query<
         'w,
         's,
         (),
@@ -606,8 +701,32 @@ type ShadowVisibilityChanges<'w, 's> = (
             )>,
         ),
     >,
-    Query<'w, 's, (), (With<Mesh3d>, With<VisibilityRange>, Without<NotShadowCaster>)>,
-    (
+    casters: Query<
+        'w,
+        's,
+        (),
+        (
+            Without<NotShadowCaster>,
+            Without<DirectionalLight>,
+            Without<NoCpuCulling>,
+            With<Mesh3d>,
+        ),
+    >,
+    /// Casters with a [`VisibilityRange`]: their LOD level may depend on the camera.
+    ranged: Query<'w, 's, (), (With<Mesh3d>, With<VisibilityRange>, Without<NotShadowCaster>)>,
+    /// The same without an [`Aabb`] (directional cascades then fall back to the camera's ranges).
+    ranged_unbounded: Query<
+        'w,
+        's,
+        (),
+        (
+            With<Mesh3d>,
+            With<VisibilityRange>,
+            Without<NotShadowCaster>,
+            Without<Aabb>,
+        ),
+    >,
+    removed: (
         RemovedComponents<'w, 's, Mesh3d>,
         RemovedComponents<'w, 's, NotShadowCaster>,
         RemovedComponents<'w, 's, NoCpuCulling>,
@@ -617,7 +736,36 @@ type ShadowVisibilityChanges<'w, 's> = (
         RemovedComponents<'w, 's, NoFrustumCulling>,
         RemovedComponents<'w, 's, ShadowLodFromLight>,
     ),
-);
+    count: Local<'s, usize>,
+}
+
+impl ShadowCasterChanges<'_, '_> {
+    /// Whether a caster changed since the previous call (one call per run). Always true with
+    /// `BEVY_NO_SHADOW_VIS_REUSE` set, for A/B measurements.
+    fn any(&mut self) -> bool {
+        let r = &mut self.removed;
+        let removed = !(r.0.is_empty()
+            && r.1.is_empty()
+            && r.2.is_empty()
+            && r.3.is_empty()
+            && r.4.is_empty()
+            && r.5.is_empty()
+            && r.6.is_empty()
+            && r.7.is_empty());
+        r.0.clear();
+        r.1.clear();
+        r.2.clear();
+        r.3.clear();
+        r.4.clear();
+        r.5.clear();
+        r.6.clear();
+        r.7.clear();
+        let count = self.casters.iter().len();
+        let changed = removed || count != *self.count || !self.changed.is_empty();
+        *self.count = count;
+        changed || std::env::var_os("BEVY_NO_SHADOW_VIS_REUSE").is_some()
+    }
+}
 
 /// Updates the visibility for [`PointLight`]s and [`SpotLight`]s so that shadow
 /// map rendering can work.
@@ -673,37 +821,26 @@ pub fn check_point_light_mesh_visibility(
     mut cubemap_visible_entities_queue: Local<Parallel<[Vec<Entity>; 6]>>,
     mut spot_visible_entities_queue: Local<Parallel<Vec<Entity>>>,
     mut checked_lights: Local<EntityHashSet>,
-    (changed_lights, changed_casters, ranged_casters, mut removed): ShadowVisibilityChanges,
+    changed_lights: Query<
+        (),
+        Or<(
+            Changed<PointLight>,
+            Changed<SpotLight>,
+            Changed<GlobalTransform>,
+            Changed<RenderLayers>,
+            Changed<CubemapFrusta>,
+            Changed<Frustum>,
+            Added<ShadowLodFromLight>,
+        )>,
+    >,
+    mut caster_changes: ShadowCasterChanges,
     mut reuse: Local<ShadowVisibilityReuse>,
 ) {
     checked_lights.clear();
 
     // Whether anything that decides a light's visible meshes changed since the previous run, for any light.
-    let removed_any = [
-        removed.0.is_empty(),
-        removed.1.is_empty(),
-        removed.2.is_empty(),
-        removed.3.is_empty(),
-        removed.4.is_empty(),
-        removed.5.is_empty(),
-        removed.6.is_empty(),
-        removed.7.is_empty(),
-    ]
-    .contains(&false);
-    removed.0.clear();
-    removed.1.clear();
-    removed.2.clear();
-    removed.3.clear();
-    removed.4.clear();
-    removed.5.clear();
-    removed.6.clear();
-    removed.7.clear();
-    let casters = visible_entity_query.iter().len();
-    let reuse_enabled = std::env::var_os("BEVY_NO_SHADOW_VIS_REUSE").is_none();
-    let casters_changed =
-        !reuse_enabled || removed_any || casters != reuse.casters || !changed_casters.is_empty();
-    reuse.casters = casters;
-    let ranges_from_camera = !ranged_casters.is_empty();
+    let casters_changed = caster_changes.any();
+    let ranges_from_camera = !caster_changes.ranged.is_empty();
     let previous_lights = mem::take(&mut reuse.lights);
     let mut kept_any = false;
     reuse.bits.clear();
