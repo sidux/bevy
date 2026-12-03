@@ -130,6 +130,7 @@ pub fn render_system(
                         && window.late_texture.is_some()
                     {
                         crate::view::window::present_late(
+                            window_entity,
                             &mut window,
                             surface_data,
                             &render_device,

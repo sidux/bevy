@@ -350,9 +350,39 @@ pub fn late_acquire() -> bool {
     *LATE.get_or_init(|| std::env::var("BEVY_LATE_ACQUIRE").is_ok_and(|v| v == "1"))
 }
 
+/// `BEVY_PRESENT_MAX_HZ=<hz>` (with [`late_acquire`]): present at most `hz` frames a second, and keep rendering the
+/// others without showing them, as Vulkan's mailbox present mode does. A window the compositor draws (not direct to
+/// display) holds each drawable until the vsync after it, so presenting faster than the panel's refresh exhausts the
+/// three drawables and every acquire then waits for a vsync (frames paced to the refresh, the GPU idle between them).
+fn present_due(window: Entity) -> bool {
+    static MAX_HZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    static DUE: std::sync::Mutex<Option<bevy_ecs::entity::EntityHashMap<std::time::Instant>>> = std::sync::Mutex::new(None);
+    let hz = *MAX_HZ.get_or_init(|| {
+        std::env::var("BEVY_PRESENT_MAX_HZ")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0)
+    });
+    if hz <= 0.0 {
+        return true;
+    }
+    let period = std::time::Duration::from_secs_f64(1.0 / hz);
+    let now = std::time::Instant::now();
+    let mut due = DUE.lock().unwrap();
+    let due = due.get_or_insert_with(Default::default).entry(window).or_insert(now);
+    if now < *due {
+        return false;
+    }
+    // On a grid of `period`: the next present is due one period after this one was (so the rate averages `hz`), but
+    // at least half a period from now (no back-to-back presents after a slow frame).
+    *due = (*due + period).max(now + period / 2);
+    true
+}
+
 /// Acquires the swap chain texture of a window that rendered into its offscreen texture (see
 /// [`late_acquire`]), copies the frame into it, and presents it.
 pub(crate) fn present_late(
+    window_entity: Entity,
     window: &mut ExtractedWindow,
     surface_data: &SurfaceData,
     render_device: &RenderDevice,
@@ -361,6 +391,9 @@ pub(crate) fn present_late(
     let Some(texture) = window.late_texture.take() else {
         return;
     };
+    if !present_due(window_entity) {
+        return;
+    }
     let surface = &surface_data.surface;
     let frame = match surface.get_current_texture() {
         wgpu::CurrentSurfaceTexture::Success(frame)
