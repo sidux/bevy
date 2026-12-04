@@ -135,12 +135,26 @@ impl Slab<MeshSlabItem> {
 }
 
 /// The handle used to retrieve a single mesh allocation.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MeshAllocationKey {
     /// The ID of the mesh asset.
     pub mesh_id: AssetId<Mesh>,
     /// The type of data: vertex data, index data, or morph data.
     pub class: ElementClass,
+}
+
+// Looked up several times per draw in every pass (vertex, index and metadata slices, slab ids): hash it as one
+// integer instead of the asset ID's variant, index, generation and `TypeId` plus the class (equal keys still hash
+// equally, so this agrees with `Eq`).
+impl core::hash::Hash for MeshAllocationKey {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        let class = self.class as u64;
+        match self.mesh_id {
+            AssetId::Index { index, .. } => state.write_u64(index.to_bits().rotate_left(3) ^ class),
+            AssetId::Uuid { uuid } => state.write_u128(uuid.as_u128() ^ (class as u128) << 120),
+        }
+    }
 }
 
 impl MeshAllocationKey {

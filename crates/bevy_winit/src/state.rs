@@ -194,6 +194,13 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
         match event {
             WinitUserEvent::WakeUp => {
                 self.redraw_requested = true;
+                // On the web a redraw waits for an animation frame, and winit cancels and re-requests that frame
+                // on every request: woken once a frame (by the page's own `requestAnimationFrame`), the app would
+                // never update. Run the update on the wake itself; the browser presents it with the page's frame.
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.ran_update_since_last_redraw = false;
+                }
             }
             WinitUserEvent::WindowAdded => {
                 let mut create_window =
