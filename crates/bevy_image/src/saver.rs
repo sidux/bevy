@@ -101,6 +101,7 @@ impl AssetSaver for ImageSaver {
             asset_usage: asset.asset_usage,
             array_layout: None,
             expand_grayscale: false,
+            generate_mipmaps: false,
         })
     }
 }

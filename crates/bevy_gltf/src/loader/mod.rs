@@ -222,6 +222,9 @@ pub struct GltfLoader {
     pub default_skinned_mesh_bounds_policy: GltfSkinnedMeshBoundsPolicy,
     /// Default mesh compression arguments for the loaded meshes.
     pub default_mesh_compression: MeshCompressionArgs,
+    /// Whether textures without mips get them, by default. Can be overridden by
+    /// [`GltfLoaderSettings::generate_mipmaps`].
+    pub default_generate_mipmaps: bool,
 }
 
 /// Specifies optional settings for processing gltfs at load time. By default, all recognized contents of
@@ -279,6 +282,9 @@ pub struct GltfLoaderSettings {
     /// Mesh attribute compression arguments for the loaded meshes.
     /// If `None`, uses the global default set by [`GltfPlugin::mesh_compression`](crate::GltfPlugin::mesh_compression).
     pub mesh_compression: Option<MeshCompressionArgs>,
+    /// Whether to generate mipmaps for textures that have none.
+    /// If `None`, uses the global default set by [`GltfPlugin::generate_mipmaps`](crate::GltfPlugin::generate_mipmaps).
+    pub generate_mipmaps: Option<bool>,
 }
 
 impl Default for GltfLoaderSettings {
@@ -296,6 +302,7 @@ impl Default for GltfLoaderSettings {
             convert_coordinates: None,
             skinned_mesh_bounds_policy: None,
             mesh_compression: None,
+            generate_mipmaps: None,
         }
     }
 }
@@ -697,6 +704,7 @@ impl GltfLoader {
                     loader.supported_compressed_formats,
                     default_sampler,
                     settings,
+                    settings.generate_mipmaps.unwrap_or(loader.default_generate_mipmaps),
                 )
                 .await?;
                 image.process_loaded_texture(load_context, &mut texture_handles);
@@ -724,6 +732,7 @@ impl GltfLoader {
                                 loader.supported_compressed_formats,
                                 default_sampler,
                                 settings,
+                                settings.generate_mipmaps.unwrap_or(loader.default_generate_mipmaps),
                             )
                             .await
                         });
@@ -1296,8 +1305,16 @@ async fn load_image<'a, 'b>(
     supported_compressed_formats: CompressedImageFormats,
     default_sampler: &ImageSamplerDescriptor,
     settings: &GltfLoaderSettings,
+    generate_mipmaps: bool,
 ) -> Result<ImageOrPath, GltfError> {
     let is_srgb = !linear_textures.contains(&gltf_texture.index());
+    // A `minFilter` of NEAREST or LINEAR asks for no mipmapping (ignored with `override_sampler`).
+    let generate_mipmaps = generate_mipmaps
+        && (settings.override_sampler
+            || !matches!(
+                gltf_texture.sampler().min_filter(),
+                Some(gltf::texture::MinFilter::Nearest | gltf::texture::MinFilter::Linear)
+            ));
     let sampler_descriptor = if settings.override_sampler {
         default_sampler.clone()
     } else {
@@ -1309,7 +1326,7 @@ async fn load_image<'a, 'b>(
             let start = view.offset();
             let end = view.offset() + view.length();
             let buffer = &buffer_data[view.buffer().index()][start..end];
-            let image = Image::from_buffer(
+            let mut image = Image::from_buffer(
                 buffer,
                 ImageType::MimeType(mime_type),
                 supported_compressed_formats,
@@ -1317,6 +1334,9 @@ async fn load_image<'a, 'b>(
                 ImageSampler::Descriptor(sampler_descriptor),
                 settings.load_materials,
             )?;
+            if generate_mipmaps {
+                image.generate_mipmaps();
+            }
             Ok(ImageOrPath::Image {
                 image,
                 label: GltfAssetLabel::Texture(gltf_texture.index()),
@@ -1330,15 +1350,19 @@ async fn load_image<'a, 'b>(
             if let Ok(data_uri) = DataUri::parse(uri) {
                 let bytes = data_uri.decode()?;
                 let image_type = ImageType::MimeType(data_uri.mime_type);
+                let mut image = Image::from_buffer(
+                    &bytes,
+                    mime_type.map(ImageType::MimeType).unwrap_or(image_type),
+                    supported_compressed_formats,
+                    is_srgb,
+                    ImageSampler::Descriptor(sampler_descriptor),
+                    settings.load_materials,
+                )?;
+                if generate_mipmaps {
+                    image.generate_mipmaps();
+                }
                 Ok(ImageOrPath::Image {
-                    image: Image::from_buffer(
-                        &bytes,
-                        mime_type.map(ImageType::MimeType).unwrap_or(image_type),
-                        supported_compressed_formats,
-                        is_srgb,
-                        ImageSampler::Descriptor(sampler_descriptor),
-                        settings.load_materials,
-                    )?,
+                    image,
                     label: GltfAssetLabel::Texture(gltf_texture.index()),
                 })
             } else {
@@ -1350,6 +1374,7 @@ async fn load_image<'a, 'b>(
                     is_srgb,
                     sampler_descriptor,
                     render_asset_usages: settings.load_materials,
+                    generate_mipmaps,
                 })
             }
         }
@@ -2205,6 +2230,7 @@ enum ImageOrPath {
         is_srgb: bool,
         sampler_descriptor: ImageSamplerDescriptor,
         render_asset_usages: RenderAssetUsages,
+        generate_mipmaps: bool,
     },
 }
 
@@ -2228,12 +2254,14 @@ impl ImageOrPath {
                 is_srgb,
                 sampler_descriptor,
                 render_asset_usages,
+                generate_mipmaps,
             } => load_context
                 .load_builder()
                 .with_settings(move |settings: &mut ImageLoaderSettings| {
                     settings.is_srgb = is_srgb;
                     settings.sampler = ImageSampler::Descriptor(sampler_descriptor.clone());
                     settings.asset_usage = render_asset_usages;
+                    settings.generate_mipmaps = generate_mipmaps;
                 })
                 .load(path),
         };

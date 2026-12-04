@@ -242,6 +242,12 @@ pub struct GltfPlugin {
 
     /// Mesh attribute compression arguments applied when loading meshes.
     pub mesh_compression: MeshCompressionArgs,
+
+    /// Generate mipmaps on the CPU for textures that arrive without them (PNG, JPEG, WebP...),
+    /// unless the glTF sampler's `minFilter` asks for no mipmapping. Without mips, distant
+    /// surfaces sample full-resolution textures: they alias and miss the texture cache.
+    /// Overridable per load with [`GltfLoaderSettings::generate_mipmaps`]. Default `true`.
+    pub generate_mipmaps: bool,
 }
 
 impl Default for GltfPlugin {
@@ -252,6 +258,7 @@ impl Default for GltfPlugin {
             convert_coordinates: GltfConvertCoordinates::default(),
             skinned_mesh_bounds_policy: Default::default(),
             mesh_compression: MeshCompressionArgs::none(),
+            generate_mipmaps: true,
         }
     }
 }
@@ -309,6 +316,7 @@ impl Plugin for GltfPlugin {
             extensions: extensions.0.clone(),
             default_skinned_mesh_bounds_policy: self.skinned_mesh_bounds_policy,
             default_mesh_compression: self.mesh_compression.clone(),
+            default_generate_mipmaps: self.generate_mipmaps,
         });
     }
 }

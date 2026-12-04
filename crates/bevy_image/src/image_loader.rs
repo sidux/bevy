@@ -162,6 +162,11 @@ pub struct ImageLoaderSettings {
     /// and `is_srgb` is ignored.
     #[serde(default = "default_expand_grayscale")]
     pub expand_grayscale: bool,
+    /// Fill in a full mip chain on the CPU ([`Image::generate_mipmaps`]) for a 2D image decoded
+    /// with a single level, in an uncompressed 8-bit format. Containers that carry their own
+    /// mips (KTX2, DDS) are left as they are. Ignored with [`Self::array_layout`].
+    #[serde(default)]
+    pub generate_mipmaps: bool,
 }
 
 fn default_expand_grayscale() -> bool {
@@ -178,6 +183,7 @@ impl Default for ImageLoaderSettings {
             asset_usage: RenderAssetUsages::default(),
             array_layout: None,
             expand_grayscale: true,
+            generate_mipmaps: false,
         }
     }
 }
@@ -278,6 +284,10 @@ impl AssetLoader for ImageLoader {
                 )?,
             };
             return Ok(image);
+        }
+
+        if settings.generate_mipmaps {
+            image.generate_mipmaps();
         }
         Ok(image)
     }
