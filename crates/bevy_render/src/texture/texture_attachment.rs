@@ -405,6 +405,8 @@ impl DepthStencilViewAttachment {
 pub struct OutputColorAttachment {
     pub view: TextureView,
     pub view_format: TextureFormat,
+    /// The final blit writes sRGB-encoded colour into this non-sRGB format (see `ManualTextureView::encode_srgb`).
+    pub encode_srgb: bool,
     is_first_call: Arc<AtomicBool>,
 }
 
@@ -413,8 +415,15 @@ impl OutputColorAttachment {
         Self {
             view,
             view_format,
+            encode_srgb: false,
             is_first_call: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// The final blit encodes sRGB into this attachment's non-sRGB format.
+    pub fn with_encode_srgb(mut self, encode_srgb: bool) -> Self {
+        self.encode_srgb = encode_srgb;
+        self
     }
 
     /// Get this texture view as an attachment. The attachment will be cleared with a value of

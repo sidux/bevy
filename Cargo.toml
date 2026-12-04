@@ -401,6 +401,9 @@ bevy_dev_tools = ["bevy_internal/bevy_dev_tools"]
 # Provides a collection of prebuilt camera controllers
 bevy_camera_controller = ["bevy_internal/bevy_camera_controller"]
 
+# VR in the browser: WebXR sessions drawn with WebGPU (XRGPUBinding)
+bevy_webxr = ["bevy_internal/bevy_webxr"]
+
 # Enables the free cam from bevy_camera_controller
 free_camera = ["bevy_internal/free_camera"]
 

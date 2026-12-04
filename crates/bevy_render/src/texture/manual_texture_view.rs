@@ -13,6 +13,9 @@ pub struct ManualTextureView {
     pub texture_view: TextureView,
     pub size: UVec2,
     pub view_format: TextureFormat,
+    /// The target holds sRGB-encoded colour in a format that does not encode it (`Rgba8Unorm`, `Bgra8Unorm`):
+    /// the final blit encodes it. WebXR layers are such targets: their textures have no sRGB view.
+    pub encode_srgb: bool,
 }
 
 impl ManualTextureView {
@@ -21,6 +24,20 @@ impl ManualTextureView {
             texture_view,
             size,
             view_format: TextureFormat::Rgba8UnormSrgb,
+            encode_srgb: false,
+        }
+    }
+
+    /// A view of `view_format`. A non-sRGB 8-bit format that the consumer reads as sRGB (an XR compositor's
+    /// layer, a canvas) is encoded by the final blit; any other format gets linear colour, as before.
+    pub fn new(texture_view: TextureView, size: UVec2, view_format: TextureFormat, srgb_data: bool) -> Self {
+        let encode_srgb = srgb_data
+            && matches!(view_format, TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm);
+        Self {
+            texture_view,
+            size,
+            view_format,
+            encode_srgb,
         }
     }
 }

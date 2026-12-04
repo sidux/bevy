@@ -1033,6 +1033,12 @@ impl ViewTarget {
         self.out_texture.as_ref().map(|t| t.view_format)
     }
 
+    /// Whether the final blit must sRGB-encode into the output (a non-sRGB format read as sRGB, like a WebXR layer).
+    #[inline]
+    pub fn out_texture_encodes_srgb(&self) -> bool {
+        self.out_texture.as_ref().is_some_and(|t| t.encode_srgb)
+    }
+
     /// This will start a new "post process write", which assumes that the caller
     /// will write the [`PostProcessWrite`]'s `source` to the `destination`.
     ///
@@ -1346,6 +1352,13 @@ pub fn prepare_view_attachments(
                 else {
                     continue;
                 };
+                let encode_srgb = match target {
+                    NormalizedRenderTarget::TextureView(id) => {
+                        manual_texture_views.get(id).is_some_and(|v| v.encode_srgb)
+                    }
+                    _ => false,
+                };
+                let attachment = attachment.with_encode_srgb(encode_srgb);
                 entry.insert(attachment);
             }
         };

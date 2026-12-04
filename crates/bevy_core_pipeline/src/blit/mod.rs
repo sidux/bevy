@@ -90,6 +90,8 @@ pub struct BlitPipelineKey {
     /// Color space of the source texture. When `Some(Srgb)` or `Some(Oklab)`, the blit converts
     /// to linear RGB before writing to the output target.
     pub source_space: Option<CompositingSpace>,
+    /// Encode linear colour as sRGB in the shader: the target is a non-sRGB format whose reader expects sRGB.
+    pub encode_srgb: bool,
 }
 
 impl SpecializedRenderPipeline for BlitPipeline {
@@ -101,6 +103,9 @@ impl SpecializedRenderPipeline for BlitPipeline {
             Some(CompositingSpace::Srgb) => shader_defs.push("SRGB_TO_LINEAR".into()),
             Some(CompositingSpace::Oklab) => shader_defs.push("OKLAB_TO_LINEAR".into()),
             Some(CompositingSpace::Linear) | None => {}
+        }
+        if key.encode_srgb {
+            shader_defs.push("LINEAR_TO_SRGB".into());
         }
 
         RenderPipelineDescriptor {

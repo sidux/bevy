@@ -34,6 +34,8 @@ pub use bevy_bsn as bsn;
 pub use bevy_camera as camera;
 #[cfg(feature = "bevy_camera_controller")]
 pub use bevy_camera_controller as camera_controller;
+#[cfg(feature = "bevy_webxr")]
+pub use bevy_webxr as webxr;
 #[cfg(feature = "bevy_clipboard")]
 pub use bevy_clipboard as clipboard;
 #[cfg(feature = "bevy_color")]

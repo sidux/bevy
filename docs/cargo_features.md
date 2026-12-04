@@ -113,6 +113,7 @@ This is the complete `bevy` cargo feature list, without "profiles" or "collectio
 |bevy_ui_debug|Provides a debug overlay for Bevy UI|
 |bevy_ui_render|Provides rendering functionality for bevy_ui|
 |bevy_ui_widgets|Headless widget collection for Bevy UI.|
+|bevy_webxr|VR in the browser: WebXR sessions drawn with WebGPU (XRGPUBinding)|
 |bevy_window|Windowing layer|
 |bevy_winit|winit window and input backend|
 |bevy_world_serialization|Provides ECS serialization functionality|
@@ -162,6 +163,7 @@ This is the complete `bevy` cargo feature list, without "profiles" or "collectio
 |mesh_picking|Provides an implementation for picking meshes|
 |meshlet|Enables the meshlet renderer for dense high-poly scenes (experimental)|
 |meshlet_processor|Enables processing meshes into meshlet meshes for `bevy_pbr`|
+|metalfx|Apple MetalFX temporal upscaling (Apple platforms, Metal backend)|
 |morph|Enables support for morph target weights in bevy_mesh|
 |morph_animation|Enables bevy_mesh and bevy_animation morph weight support|
 |mouse|Mouse support. Automatically enabled by `bevy_window`.|

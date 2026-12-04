@@ -361,6 +361,7 @@ bevy_audio = ["dep:bevy_audio", "bevy_dev_tools?/bevy_audio"]
 
 # Provides a collection of prebuilt camera controllers
 bevy_camera_controller = ["dep:bevy_camera_controller"]
+bevy_webxr = ["dep:bevy_webxr"]
 free_camera = ["bevy_camera_controller/free_camera"]
 pan_camera = ["bevy_camera_controller/pan_camera"]
 pan_orbit_camera = [
@@ -574,6 +575,7 @@ bevy_a11y = { path = "../bevy_a11y", optional = true, version = "0.20.0-dev", fe
   "bevy_reflect",
 ] }
 bevy_camera_controller = { path = "../bevy_camera_controller", optional = true, version = "0.20.0-dev", default-features = false }
+bevy_webxr = { path = "../bevy_webxr", optional = true, version = "0.20.0-dev" }
 bevy_curve = { path = "../bevy_curve", optional = true, version = "0.20.0-dev", default-features = false, features = [
   "alloc",
   "bevy_reflect",
