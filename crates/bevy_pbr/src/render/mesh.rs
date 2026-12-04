@@ -52,7 +52,7 @@ use bevy_render::mesh::MeshMetadataFallbackBuffer;
 use bevy_render::{
     batching::{
         gpu_preprocessing::{
-            self, GpuPreprocessingSupport, IndirectBatchSet, IndirectParametersBuffers,
+            self, ForceCpuPreprocessing, GpuPreprocessingMode, GpuPreprocessingSupport, IndirectBatchSet, IndirectParametersBuffers,
             IndirectParametersIndexed, IndirectParametersMetadata, IndirectParametersNonIndexed,
             InstanceInputUniformBuffer, UntypedPhaseIndirectParametersBuffers,
         },
@@ -246,6 +246,14 @@ impl Plugin for MeshRenderPlugin {
                     check_views_need_specialization.in_set(PrepareAssets),
                 );
 
+            // With the GPU instance buffer builder turned off, the rest of the renderer (views, batching, indirect
+            // draws) must take the CPU path too, as on a device without GPU preprocessing: otherwise the views
+            // expect GPU-built instance buffers that nothing fills, and nothing is drawn.
+            if !self.use_gpu_instance_buffer_builder {
+                render_app.insert_resource(ForceCpuPreprocessing);
+                render_app.world_mut().resource_mut::<GpuPreprocessingSupport>().max_supported_mode =
+                    GpuPreprocessingMode::None;
+            }
             let gpu_preprocessing_support =
                 render_app.world().resource::<GpuPreprocessingSupport>();
             let use_gpu_instance_buffer_builder =

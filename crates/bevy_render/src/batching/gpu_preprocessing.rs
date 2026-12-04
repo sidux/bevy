@@ -119,6 +119,16 @@ pub struct GpuPreprocessingSupport {
     pub max_supported_mode: GpuPreprocessingMode,
 }
 
+/// A render-world marker: when present, [`GpuPreprocessingSupport`] reports
+/// [`GpuPreprocessingMode::None`] whatever the device supports, so every view
+/// takes the CPU preprocessing path (as on a device without compute shaders).
+///
+/// `PbrPlugin { use_gpu_instance_buffer_builder: false, .. }` inserts it: the
+/// mesh instances are then built on the CPU, and the views must not expect
+/// GPU-built instance buffers.
+#[derive(Clone, Copy, Default, Resource)]
+pub struct ForceCpuPreprocessing;
+
 impl GpuPreprocessingSupport {
     /// Returns true if this GPU preprocessing support level isn't `None`.
     #[inline]
@@ -1591,6 +1601,11 @@ where
 impl FromWorld for GpuPreprocessingSupport {
     fn from_world(world: &mut World) -> Self {
         let adapter = world.resource::<RenderAdapter>();
+        if world.contains_resource::<ForceCpuPreprocessing>() {
+            return GpuPreprocessingSupport {
+                max_supported_mode: GpuPreprocessingMode::None,
+            };
+        }
         let device = world.resource::<RenderDevice>();
 
         // Filter Android drivers that are incompatible with GPU preprocessing:
