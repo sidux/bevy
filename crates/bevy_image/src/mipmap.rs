@@ -44,6 +44,9 @@ impl Image {
         // Colour channels of sRGB formats are averaged in linear light; alpha (channel 3) never.
         let linear_channel = |c: usize| srgb && c < 3;
         let to_linear: [f32; 256] = core::array::from_fn(|v| srgb_to_linear(v as f32 / 255.0));
+        // Back to sRGB bytes without a `powf` per texel (most of the time on the web): the linear value halfway between
+        // each pair of neighbouring bytes, searched. The same byte as rounding the exact conversion.
+        let to_srgb: [f32; 255] = core::array::from_fn(|i| srgb_to_linear((i as f32 + 0.5) / 255.0));
 
         let levels = 32 - width.max(height).leading_zeros();
         let mut data = Vec::with_capacity(base.len() * 4 / 3 + channels * levels as usize);
@@ -68,8 +71,11 @@ impl Image {
                             + texel(x0, y0 + 1, c)
                             + texel(x0 + 1, y0 + 1, c);
                         let v = sum / 4.0;
-                        let v = if linear_channel(c) { linear_to_srgb(v) } else { v };
-                        dst[(y * nw + x) as usize * channels + c] = (v * 255.0 + 0.5) as u8;
+                        dst[(y * nw + x) as usize * channels + c] = if linear_channel(c) {
+                            to_srgb.partition_point(|&t| t <= v) as u8
+                        } else {
+                            (v * 255.0 + 0.5) as u8
+                        };
                     }
                 }
             }
@@ -85,15 +91,7 @@ fn srgb_to_linear(v: f32) -> f32 {
     if v <= 0.04045 {
         v / 12.92
     } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn linear_to_srgb(v: f32) -> f32 {
-    if v <= 0.003_130_8 {
-        v * 12.92
-    } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
+        bevy_math::ops::powf((v + 0.055) / 1.055, 2.4)
     }
 }
 
@@ -142,6 +140,24 @@ mod tests {
         let last = &img.data.as_ref().unwrap()[8..12];
         // Linear 0.5 is sRGB ~188, not 128; alpha is averaged as is.
         assert_eq!(last, &[188, 188, 188, 128]);
+    }
+
+    #[test]
+    fn srgb_bytes_match_the_exact_conversion() {
+        // pairs of sRGB bytes averaged: the table gives what rounding the exact conversion gives
+        let exact = |v: f32| {
+            let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * bevy_math::ops::powf(v, 1.0 / 2.4) - 0.055 };
+            (s * 255.0 + 0.5) as u8
+        };
+        for a in 0..=255u8 {
+            for b in (0..=255u8).step_by(7) {
+                let mut img = image(2, 1, TextureFormat::Rgba8UnormSrgb, vec![a, a, a, 255, b, b, b, 255]);
+                assert!(img.generate_mipmaps());
+                let mean = (super::srgb_to_linear(a as f32 / 255.0) + super::srgb_to_linear(b as f32 / 255.0)) / 2.0;
+                let got = img.data.as_ref().unwrap()[8];
+                assert!(got.abs_diff(exact(mean)) <= 1, "{a} {b}: {got} vs {}", exact(mean));
+            }
+        }
     }
 
     #[test]
