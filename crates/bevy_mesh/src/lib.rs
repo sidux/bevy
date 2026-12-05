@@ -5,6 +5,7 @@ extern crate core;
 
 mod components;
 mod conversions;
+mod fast_tangents;
 mod index;
 mod mesh;
 #[cfg(feature = "bevy_mikktspace")]
@@ -19,6 +20,7 @@ use bevy_asset::{AssetApp, AssetEventSystems};
 use bevy_ecs::schedule::IntoScheduleConfigs;
 use bitflags::bitflags;
 pub use components::*;
+pub use fast_tangents::*;
 pub use index::*;
 pub use mesh::*;
 #[cfg(feature = "bevy_mikktspace")]
